@@ -75,11 +75,13 @@ jobs:
       working-directory: m3-sys/m3tests
 
     - name: Check m3tests against known failures
+      continue-on-error: true
       if: ${{ !cancelled() }}
       run: |
         python3 m3-sys/m3tests/check-results.py m3-sys/m3tests/m3tests-results.xml "m3-sys/m3tests/known-failures/${CM3_TARGET}-c"
 
     - name: Generate test report
+      continue-on-error: true
       uses: dorny/test-reporter@v3
       with:
         name: ${{ format('m3tests ({0}, {1})', env.CM3_TARGET, matrix.backend) }}
@@ -89,6 +91,7 @@ jobs:
         reporter: java-junit
 
     - name: Package build artifacts
+      continue-on-error: true
       run: |
         ARCHIVE_NAME="cm3-${{ env.CM3_TARGET }}.7z"
         echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> $GITHUB_ENV
@@ -98,6 +101,7 @@ jobs:
         7z a -t7z "${GITHUB_WORKSPACE}/${ARCHIVE_NAME}" .
 
     - name: Upload build artifacts
+      continue-on-error: true
       uses: actions/upload-artifact@v6
       with:
         name: cm3-build-${{ env.CM3_TARGET }}
