@@ -8,7 +8,7 @@ UNSAFE MODULE Main;
 IMPORT Process, IO, Rd, Wr, FileRd, FileWr, Thread, OSError, TextRefTbl;
 IMPORT Convert, CoffTime, File, FS, Text, Word, TextWr, TextSeq;
 IMPORT Fmt, Time, IntArraySort, RegularFile, Params, Pathname;
-IMPORT ASCII, Ctypes, TextLiteral, WinNT;
+IMPORT Ctypes, TextLiteral, WinNT, TextExtras;
 
 TYPE
   UINT8 = Ctypes.unsigned_char;
@@ -21,37 +21,10 @@ CONST
   ArchiveMagic = "!<arch>\n";
   EndHeader    = "`\n";
   PadChar      = '\n';
-
-  (* TODO Remove these when m3core updated *)
   IMAGE_FILE_MACHINE_I386      = 16_014c;
-  IMAGE_FILE_MACHINE_R3000     = 16_0162;
-  IMAGE_FILE_MACHINE_R4000     = 16_0166;
-  IMAGE_FILE_MACHINE_R10000    = 16_0168;
-  IMAGE_FILE_MACHINE_WCEMIPSV2 = 16_0169;
-  IMAGE_FILE_MACHINE_ALPHA     = 16_0184;
-  IMAGE_FILE_MACHINE_SH3       = 16_01a2;
-  IMAGE_FILE_MACHINE_SH3DSP    = 16_01a3;
-  IMAGE_FILE_MACHINE_SH3E      = 16_01a4;
-  IMAGE_FILE_MACHINE_SH4       = 16_01a6;
-  IMAGE_FILE_MACHINE_SH5       = 16_01a8;
-  IMAGE_FILE_MACHINE_ARM       = 16_01c0;
-  IMAGE_FILE_MACHINE_THUMB     = 16_01c2;
-  IMAGE_FILE_MACHINE_ARMNT     = 16_01c4; (* ARM Thumb-2 Little-Endian *)
-  IMAGE_FILE_MACHINE_AM33      = 16_01d3;
-  IMAGE_FILE_MACHINE_POWERPC   = 16_01F0;
-  IMAGE_FILE_MACHINE_POWERPCFP = 16_01f1;
-  IMAGE_FILE_MACHINE_IA64      = 16_0200;
-  IMAGE_FILE_MACHINE_MIPS16    = 16_0266;
-  IMAGE_FILE_MACHINE_ALPHA64   = 16_0284;
-  IMAGE_FILE_MACHINE_MIPSFPU   = 16_0366;
-  IMAGE_FILE_MACHINE_MIPSFPU16 = 16_0466;
-  IMAGE_FILE_MACHINE_TRICORE   = 16_0520;
-  IMAGE_FILE_MACHINE_CEF       = 16_0CEF;
-  IMAGE_FILE_MACHINE_EBC       = 16_0EBC;
+  IMAGE_FILE_MACHINE_ARMNT     = 16_01c4;
   IMAGE_FILE_MACHINE_AMD64     = 16_8664;
-  IMAGE_FILE_MACHINE_M32R      = 16_9041;
   IMAGE_FILE_MACHINE_ARM64     = 16_AA64;
-  IMAGE_FILE_MACHINE_CEE       = 16_C0EE;
 
 (* File header format. *)
 
@@ -121,37 +94,9 @@ BEGIN
     trimUnderscore := machine = WinNT.IMAGE_FILE_MACHINE_I386;
 
     RETURN machine = IMAGE_FILE_MACHINE_I386
-      OR machine = IMAGE_FILE_MACHINE_ARM
       OR machine = IMAGE_FILE_MACHINE_ARM64
       OR machine = IMAGE_FILE_MACHINE_ARMNT
-      OR machine = IMAGE_FILE_MACHINE_AMD64
-
-      (* The rest are historical/hypothetical. *)
-
-      OR machine = IMAGE_FILE_MACHINE_R3000
-      OR machine = IMAGE_FILE_MACHINE_R4000
-      OR machine = IMAGE_FILE_MACHINE_R10000
-      OR machine = IMAGE_FILE_MACHINE_WCEMIPSV2
-      OR machine = IMAGE_FILE_MACHINE_ALPHA
-      OR machine = IMAGE_FILE_MACHINE_SH3
-      OR machine = IMAGE_FILE_MACHINE_SH3DSP
-      OR machine = IMAGE_FILE_MACHINE_SH3E
-      OR machine = IMAGE_FILE_MACHINE_SH4
-      OR machine = IMAGE_FILE_MACHINE_SH5
-      OR machine = IMAGE_FILE_MACHINE_THUMB
-      OR machine = IMAGE_FILE_MACHINE_AM33
-      OR machine = IMAGE_FILE_MACHINE_POWERPC
-      OR machine = IMAGE_FILE_MACHINE_POWERPCFP
-      OR machine = IMAGE_FILE_MACHINE_IA64
-      OR machine = IMAGE_FILE_MACHINE_MIPS16
-      OR machine = IMAGE_FILE_MACHINE_ALPHA64
-      OR machine = IMAGE_FILE_MACHINE_MIPSFPU
-      OR machine = IMAGE_FILE_MACHINE_MIPSFPU16
-      OR machine = IMAGE_FILE_MACHINE_TRICORE
-      OR machine = IMAGE_FILE_MACHINE_CEF
-      OR machine = IMAGE_FILE_MACHINE_EBC
-      OR machine = IMAGE_FILE_MACHINE_M32R
-      OR machine = IMAGE_FILE_MACHINE_CEE;
+      OR machine = IMAGE_FILE_MACHINE_AMD64;
 
 END HandleArchitecture;
 
@@ -184,7 +129,7 @@ PROCEDURE ProcessArg (arg: TEXT) =
       END;
       ReadCommandFile (arg);
     ELSIF (ch = '-') THEN
-      IF TextExtras_CIEqual (Text.Sub (arg, 0, 5), "-out:") THEN
+      IF TextExtras.CIEqual (Text.Sub (arg, 0, 5), "-out:") THEN
         IF (lib_name # NIL) THEN
           Die ("multiple library names specified: \"", lib_name, "\" and \"",
                 Text.Sub (arg, 5), "\".");
@@ -193,19 +138,19 @@ PROCEDURE ProcessArg (arg: TEXT) =
         IF Text.Length (lib_name) <= 0 THEN
           Die ("missing library name: -out:<lib>");
         END;
-      ELSIF TextExtras_CIEqual (Text.Sub (arg, 0, 5), "-ign:") THEN
+      ELSIF TextExtras.CIEqual (Text.Sub (arg, 0, 5), "-ign:") THEN
         WITH ignText = Text.Sub (arg, 5) DO
           IF ignoreTexts = NIL THEN
             ignoreTexts := NEW(TextSeq.T).init();
           END;
           ignoreTexts.addhi(ignText);
         END;
-      ELSIF TextExtras_CIEqual (arg, "-v") THEN
+      ELSIF TextExtras.CIEqual (arg, "-v") THEN
         verbose := TRUE;
-      ELSIF TextExtras_CIEqual (arg, "-h") OR TextExtras_CIEqual (arg, "-help") THEN
+      ELSIF TextExtras.CIEqual (arg, "-h") OR TextExtras.CIEqual (arg, "-help") THEN
         Usage();
         Process.Exit(0);
-      ELSIF TextExtras_CIEqual (arg, "-noclean") THEN
+      ELSIF TextExtras.CIEqual (arg, "-noclean") THEN
         cleanSymbols := FALSE;
       ELSE
         Die ("unrecognized option: \"", arg, "\"");
@@ -287,9 +232,9 @@ PROCEDURE CheckLibName () =
       (* add on a ".LIB" extension *)
       def_name := Pathname.Join (NIL, lib_name, "def");
       lib_name := Pathname.Join (NIL, lib_name, "lib");
-    ELSIF TextExtras_CIEqual (ext, "lib") OR TextExtras_CIEqual (ext, "a") THEN
+    ELSIF TextExtras.CIEqual (ext, "lib") OR TextExtras.CIEqual (ext, "a") THEN
       def_name := Pathname.ReplaceExt (lib_name, "def");
-    ELSIF TextExtras_CIEqual (ext, "def") THEN
+    ELSIF TextExtras.CIEqual (ext, "def") THEN
       def_name := lib_name;
       lib_name := Pathname.ReplaceExt (lib_name, "lib");
     ELSE
@@ -943,29 +888,6 @@ PROCEDURE Die (a, b, c, d, e: TEXT := NIL) =
     END;
     Process.Exit (1);
   END Die;
-
-(*--------------------------------------------------------------------------*)
-
-PROCEDURE TextExtras_CIEqual(t, u: Text.T): BOOLEAN RAISES {} =
-  VAR
-    lt: CARDINAL := Text.Length(t);
-    lu: CARDINAL := Text.Length(u);
-    i: CARDINAL := 0;
-  BEGIN
-    IF lt = lu THEN
-      IF Text.Equal(t, u) THEN
-        RETURN TRUE;
-      END;
-      WHILE i<lt DO
-        IF ASCII.Upper[Text.GetChar (t, i)] # ASCII.Upper[Text.GetChar (u, i)] THEN
-          RETURN FALSE
-        ELSE INC(i)
-        END;
-      END;
-      RETURN TRUE;
-    ELSE RETURN FALSE
-    END;
-  END TextExtras_CIEqual;
 
 (*--------------------------------------------------------------------------*)
 

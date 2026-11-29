@@ -9,16 +9,16 @@ on:
         required: false
         type: string
       release:
-        default: https://github.com/VictorMiasnikov/cm3/releases/download/d5.12.1-ZZYYXX-20261110
+        default: https://github.com/modula3/cm3/releases/download/d5.12.2
         required: false
         type: string
       bootstrap:
-        default: cm3-boot-I386_NT-d5.12.1-ZZYYXX-20261110.7z
+        default: cm3-boot-I386_NT-d5.12.2.7z
         required: false
         type: string
 
 jobs:
-  build:
+  build-and-test:
     runs-on: ${{ inputs.os }}
     timeout-minutes: 60
 
@@ -37,7 +37,6 @@ jobs:
     steps:
     - name: Install command-line tools
       run: |
-        choco install wget
         rem procdump lets ci-watchdog.py dump a hung cm3; the build runs without it.
         choco install procdump || echo procdump not installed
 
@@ -48,13 +47,13 @@ jobs:
 
     - name: Define install location
       run: |
-        for %%I in (..) do echo CM3_INSTALL=%%~fI\install\cm3>>%GITHUB_ENV%
+        echo CM3_INSTALL=%CD%/../install/cm3>>%GITHUB_ENV%
 
     - name: Install bootstrap release
       run: |
-        mkdir ..\build ..\install
-        cd ..\install
-        wget --quiet "${{ inputs.release }}/${{ inputs.bootstrap }}"
+        mkdir "../build" "../install"
+        cd ../install
+        curl -fLO "${{ inputs.release }}/${{ inputs.bootstrap }}"
         7z x -o.. "${{ inputs.bootstrap }}"
         cmake -S ..\bootstrap -B ..\build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_PREFIX=%CM3_INSTALL% -A Win32
         cmake --build ..\build --config RelWithDebInfo
@@ -73,13 +72,13 @@ jobs:
     - name: Run compiler validation suite
       continue-on-error: true
       run: |
-        python3 ..\..\scripts\ci-watchdog.py --dumps ..\..\dumps -- cm3 -DHTML
-      working-directory: m3-sys\m3tests
+        python3 ../../scripts/ci-watchdog.py --dumps ../../dumps -- cm3 -DHTML
+      working-directory: m3-sys/m3tests
 
     - name: Check m3tests against known failures
       if: ${{ !cancelled() }}
       run: |
-        python3 m3-sys\m3tests\check-results.py m3-sys\m3tests\m3tests-results.xml m3-sys\m3tests\known-failures\%CM3_TARGET%-${{ matrix.backend }}
+        python3 m3-sys/m3tests/check-results.py m3-sys/m3tests/m3tests-results.xml m3-sys/m3tests/known-failures/%CM3_TARGET%-${{ matrix.backend }}
 
     - name: Generate test report
       uses: dorny/test-reporter@v3
