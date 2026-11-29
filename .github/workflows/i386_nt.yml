@@ -92,7 +92,7 @@ jobs:
 
     - name: Upload dumps of a hung cm3
       if: always()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: hang-dumps-I386_NT-${{ matrix.backend }}
         path: dumps
