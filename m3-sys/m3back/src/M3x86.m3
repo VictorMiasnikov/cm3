@@ -1287,7 +1287,8 @@ END IsAlloca;
 PROCEDURE import_procedure (u: U;  n: Name;  n_params: INTEGER;
                             ret_type: Type;  cc: CallingConvention;
                             <*UNUSED*>return_typeid: TypeUID := 0;
-                            <*UNUSED*>return_typename := M3ID.NoID): Proc =
+                            <*UNUSED*>return_typename := M3ID.NoID;
+                            <*UNUSED*>external := FALSE): Proc =
   VAR p := NewProc (u, n, n_params, ret_type, cc);
   BEGIN
     p.import := TRUE;
@@ -1425,6 +1426,57 @@ PROCEDURE begin_procedure (u: U;  p: Proc) =
     begin_block(u);
   END begin_procedure;
 
+CONST PageBytes = 4096;
+
+PROCEDURE ProbeFrame (u: U) =
+  (* A frame of a page or more must be committed a page at a time: Windows
+     grows a thread's stack by touching its guard page, and the prologue's
+     single "sub esp, frame" skips past it, so the first push faults
+     (m3tests p348).  As MSVC's __chkstk does, the prologue's
+     6-byte "sub esp, imm32" becomes "jmp stub; nop", and the stub, after
+     the procedure's code, touches each page on the way down:
+         mov eax, frame
+       L: cmp eax, 4096
+         jb D
+         sub esp, 4096
+         or dword ptr [esp], 0
+         sub eax, 4096
+         jmp L
+       D: sub esp, eax
+         jmp back           ; to the byte after the prologue's imm32
+     EAX is free here: the static link arrives in ECX. *)
+  CONST JMP = 16_E9;  NOP = 16_90;
+  VAR sub := u.procframe_ptr - 2;     (* the "81 EC imm32" *)
+      back := u.procframe_ptr + 4;
+      stub := u.obj.cursor(Seg.Text);
+  BEGIN
+    u.obj.append(Seg.Text, 16_B8, 1);                  (* mov eax, imm32 *)
+    u.obj.append(Seg.Text, u.current_proc.framesize, 4);
+    u.obj.append(Seg.Text, 16_3D, 1);                  (* L: cmp eax, 4096 *)
+    u.obj.append(Seg.Text, PageBytes, 4);
+    u.obj.append(Seg.Text, 16_72, 1);                  (* jb D *)
+    u.obj.append(Seg.Text, 17, 1);
+    u.obj.append(Seg.Text, 16_81, 1);                  (* sub esp, 4096 *)
+    u.obj.append(Seg.Text, 16_EC, 1);
+    u.obj.append(Seg.Text, PageBytes, 4);
+    u.obj.append(Seg.Text, 16_83, 1);                  (* or [esp], 0 *)
+    u.obj.append(Seg.Text, 16_0C, 1);
+    u.obj.append(Seg.Text, 16_24, 1);
+    u.obj.append(Seg.Text, 0, 1);
+    u.obj.append(Seg.Text, 16_2D, 1);                  (* sub eax, 4096 *)
+    u.obj.append(Seg.Text, PageBytes, 4);
+    u.obj.append(Seg.Text, 16_EB, 1);                  (* jmp L *)
+    u.obj.append(Seg.Text, 16_E8, 1);                  (*   -24 *)
+    u.obj.append(Seg.Text, 16_2B, 1);                  (* D: sub esp, eax *)
+    u.obj.append(Seg.Text, 16_E0, 1);
+    u.obj.append(Seg.Text, JMP, 1);                    (* jmp back *)
+    u.obj.append(Seg.Text, back - (u.obj.cursor(Seg.Text) + 4), 4);
+
+    u.obj.patch(Seg.Text, sub, JMP, 1);                (* jmp stub *)
+    u.obj.patch(Seg.Text, sub + 1, stub - (sub + 5), 4);
+    u.obj.patch(Seg.Text, sub + 5, NOP, 1);
+  END ProbeFrame;
+
 PROCEDURE end_procedure (u: U;  p: Proc) =
   VAR realproc := NARROW(p, x86Proc);
   BEGIN
@@ -1442,7 +1494,11 @@ PROCEDURE end_procedure (u: U;  p: Proc) =
     u.current_proc.framesize := Word.And(u.current_proc.framesize + 3,
                                          16_FFFFFFFC);
 
-    u.obj.patch(Seg.Text, u.procframe_ptr, u.current_proc.framesize, 4);
+    IF u.current_proc.framesize >= PageBytes THEN
+      ProbeFrame(u);
+    ELSE
+      u.obj.patch(Seg.Text, u.procframe_ptr, u.current_proc.framesize, 4);
+    END;
 
     u.in_proc := FALSE;
 
@@ -1594,8 +1650,39 @@ PROCEDURE if_compare (u: U;  type: ZType;  op: CompareOp;  label: Label;
     ELSE
     END;
 
-    u.cg.brOp(cond, label);
+    IF Target.FloatType [type]
+      THEN FloatBranch (u, cond, label);
+      ELSE u.cg.brOp(cond, label);
+    END;
   END if_compare;
+
+PROCEDURE FloatBranch (u: U;  cond: Cond;  label: Label) =
+  (* Branch to label if cond holds of the flags an x87 compare has left
+     (FCOM, FNSTSW AX, SAHF: CF, PF and ZF are C0, C2 and C3).
+
+     When an operand is a NaN the compare is unordered and sets all three
+     flags, which reads as "below" and as "equal".  But a NaN is not less
+     than, equal to or greater than anything: every comparison with one
+     is FALSE, except #, which is NOT = and so TRUE.  So the conditions
+     that the unordered flags satisfy (E, B, BE) do not branch when PF is
+     set, and NE branches when it is.  A and AE need CF clear, and are
+     right as they are.  Before this, nan = nan and nan < x were TRUE and
+     nan # nan was FALSE, where the test for a NaN is x # x. *)
+  VAR skip: Label;
+  BEGIN
+    CASE cond OF
+    | Cond.E, Cond.B, Cond.BE =>
+        skip := u.cg.reserve_labels (1, TRUE);
+        u.cg.brOp (Cond.P, skip);
+        u.cg.brOp (cond, label);
+        u.cg.set_label (skip);
+    | Cond.NE =>
+        u.cg.brOp (Cond.P, label);
+        u.cg.brOp (cond, label);
+    ELSE
+        u.cg.brOp (cond, label);
+    END;
+  END FloatBranch;
 
 PROCEDURE case_jump (u: U;  type: IType;  READONLY labels: ARRAY OF Label) =
   (* "GOTO labels[s0.type] ; pop" with no range checking on s0.type *)
@@ -2258,7 +2345,14 @@ PROCEDURE div (u: U;  type: IType;  a, b: Sign) =
               | Type.Word64 => builtin := Builtin.udiv64;
               ELSE <* ASSERT FALSE *>
       END;
-      u.vstack.swap();
+      IF type = Type.Int64 THEN
+        (* m3_div64 (divisor, dividend) takes its operands the other way
+           round from _aulldiv (dividend, divisor).  Swapped for both, the
+           unsigned ones computed divisor DIV dividend: Long.Divide
+           (16_FFL, 16L) was 0 and Long.Mod 16, and Fmt.LongUnsigned
+           printed nothing right. *)
+        u.vstack.swap();
+      END;
       start_int_proc (u, builtin);
       pop_param(u, Type.Word64);
       pop_param(u, Type.Word64);
@@ -2291,7 +2385,14 @@ PROCEDURE mod (u: U;  type: IType;  a, b: Sign) =
               | Type.Word64 => builtin := Builtin.umod64;
               ELSE <* ASSERT FALSE *>
       END;
-      u.vstack.swap();
+      IF type = Type.Int64 THEN
+        (* m3_mod64 (divisor, dividend) takes its operands the other way
+           round from _aullrem (dividend, divisor).  Swapped for both, the
+           unsigned ones computed divisor DIV dividend: Long.Divide
+           (16_FFL, 16L) was 0 and Long.Mod 16, and Fmt.LongUnsigned
+           printed nothing right. *)
+        u.vstack.swap();
+      END;
       start_int_proc (u, builtin);
       pop_param(u, Type.Word64);
       pop_param(u, Type.Word64);
@@ -3034,7 +3135,14 @@ PROCEDURE inline_copy (u: U; n, size: INTEGER; forward: BOOLEAN) =
       start := n - 1; end := 0; step := -1;
     END;
 
-    movereg := u.vstack.freereg(operandPart := 0);
+    IF size = 1 THEN
+      (* a byte move needs a register with a byte form (EAX..EDX): with ESI
+         or EDI the encoding names DH or BH, and the wrong byte is stored
+         (m3tests p349) *)
+      movereg := u.vstack.freereg(RegistersForByteOperations, operandPart := 0);
+    ELSE
+      movereg := u.vstack.freereg(operandPart := 0);
+    END;
 
     WITH stop0 = u.vstack.op(u.vstack.pos(0, "inline_copy")),
          stop1 = u.vstack.op(u.vstack.pos(1, "inline_copy")) DO
@@ -3265,12 +3373,15 @@ PROCEDURE zero (u: U;  n: INTEGER;  type: MType) =
       u.vstack.newdest(u.cg.reg[EDI]);
 
     ELSE
-      WITH stack0 = u.vstack.pos(0, "zero"),
-           stop0 = u.vstack.op(stack0) DO
+      WITH stack0 = u.vstack.pos(0, "zero") DO
         u.vstack.find(stack0, Force.anyreg, AllRegisters, TRUE);
-        FOR i := 0 TO n - 1 DO
-          u.cg.store_ind(Operand { loc := OLoc.imm, imm := TZero, optype := type },
-                         stop0, i * size, faketype[size]);
+        (* op returns a copy: take it after find has put the address in a
+           register, or store_ind sees where it was before *)
+        WITH stop0 = u.vstack.op(stack0) DO
+          FOR i := 0 TO n - 1 DO
+            u.cg.store_ind(Operand { loc := OLoc.imm, imm := TZero, optype := type },
+                           stop0, i * size, faketype[size]);
+          END
         END
       END
     END;
@@ -4335,6 +4446,8 @@ PROCEDURE fltregcmp (u: U): BOOLEAN =
 
 PROCEDURE condset (u: U; cond: Cond; type: ZType) =
   VAR reversed := FALSE;
+      unordered: Cond;
+      done: Label;
   BEGIN
 
     (* This function used to deal with any integer type
@@ -4354,6 +4467,22 @@ PROCEDURE condset (u: U; cond: Cond; type: ZType) =
     WITH stop0 = u.vstack.op(u.vstack.pos(0, "condset")) DO
       stop0.mvar.var.stack_temp := FALSE;
       u.cg.setccOp(stop0, cond);
+      (* An unordered compare (an operand is a NaN; see FloatBranch) sets
+         CF, PF and ZF, which E, B and BE take for TRUE and NE for FALSE.
+         Where PF is set, set the byte again by a condition that those
+         flags give the right answer to: A is FALSE of them, BE TRUE.
+         (SETcc and Jcc leave the flags as they are.) *)
+      CASE cond OF
+      | Cond.E, Cond.B, Cond.BE => unordered := Cond.A;
+      | Cond.NE                 => unordered := Cond.BE;
+      ELSE                         unordered := cond;
+      END;
+      IF unordered # cond THEN
+        done := u.cg.reserve_labels (1, TRUE);
+        u.cg.brOp (Cond.NP, done);
+        u.cg.setccOp (stop0, unordered);
+        u.cg.set_label (done);
+      END;
     END
   END condset;
 

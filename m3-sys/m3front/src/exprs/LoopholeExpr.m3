@@ -142,7 +142,14 @@ PROCEDURE Check (p: P;  VAR cs: Expr.CheckState) =
       ELSE
         p.kind := Kind.V_to_A;
       END;
-    ELSIF (src_info.stk_type = dest_info.stk_type) THEN
+    ELSIF (src_info.stk_type = dest_info.stk_type)
+      AND (struct_in = struct_out) THEN
+      (* A structure and a scalar are never the same to the code generator,
+         whatever their stack types: a structure is on the stack as its
+         address, so with an address-like scalar (ADDRESS, a reference, a
+         procedure) both are Addr, and taking the one for the other gave a
+         record's address for its bits, and a pointer's target for its
+         bits. *)
       p.kind := Kind.Noop;
     ELSIF struct_out THEN
       IF desig_in THEN
@@ -308,7 +315,7 @@ PROCEDURE Compile (p: P; <*UNUSED*> StaticOnly: BOOLEAN) =
         PushTmp (p, z_align);
     | Kind.D_to_V =>
         Expr.Compile (e);
-        LoopholeValue (u_info, t_info, sz);
+        LoopholeValue (u_info, t_info, sz, IsSigned (t));
         (*** back-ends have problems with this because floating-point
            variables may be in floating-point registers...
         Expr.PrepLValue (e);
@@ -322,7 +329,7 @@ PROCEDURE Compile (p: P; <*UNUSED*> StaticOnly: BOOLEAN) =
         CG.Load_indirect (t_stk_type, 0, sz, t_align);
     | Kind.V_to_V =>
         Expr.Compile (e);
-        LoopholeValue (u_info, t_info, sz);
+        LoopholeValue (u_info, t_info, sz, IsSigned (t));
     END;
   END Compile;
 
@@ -331,7 +338,8 @@ PROCEDURE Compile (p: P; <*UNUSED*> StaticOnly: BOOLEAN) =
    two are the same size, and otherwise convert the value.  An integer of
    sz bits may have a wider stack type (a BITS 32 FOR subrange of INTEGER
    is an Int64 on a 64-bit target), so go through its memory type. *)
-PROCEDURE LoopholeValue (READONLY u_info, t_info: Type.Info;  sz: INTEGER) =
+PROCEDURE LoopholeValue (READONLY u_info, t_info: Type.Info;  sz: INTEGER;
+                         t_signed: BOOLEAN) =
   VAR u := u_info.stk_type;  t := t_info.stk_type;
   BEGIN
     IF IsFloat (u) AND NOT IsFloat (t) AND TargetMap.CG_Size[t] # sz
@@ -342,10 +350,34 @@ PROCEDURE LoopholeValue (READONLY u_info, t_info: Type.Info;  sz: INTEGER) =
        AND TargetMap.CG_Size[u_info.mem_type] = sz THEN
       CG.Loophole (u, u_info.mem_type);
       CG.Loophole (u_info.mem_type, t);
+    ELSIF IsInt (u) AND IsInt (t) AND sz < TargetMap.CG_Size[t] THEN
+      (* An integer of fewer bits than its stack type is on the stack
+         extended as its own type extends it: a BITS 8 FOR [-128 .. 127]
+         that is -2 has ones above its eight bits, and a BITS 8 FOR
+         [0 .. 255] that is 254, the same eight bits, has zeros.  Taken as
+         it stood, the one LOOPHOLEd to the other was -2, which the type
+         does not have.  The result is those sz bits, extended as t is. *)
+      CG.Loophole (u, t);
+      CG.Extract_mn (t, t_signed, 0, sz);
     ELSE
       CG.Loophole (u, t);
     END;
   END LoopholeValue;
+
+PROCEDURE IsInt (t: CG.Type): BOOLEAN =
+  BEGIN
+    RETURN t IN SET OF CG.Type {CG.Type.Word8, CG.Type.Int8,
+                                CG.Type.Word16, CG.Type.Int16,
+                                CG.Type.Word32, CG.Type.Int32,
+                                CG.Type.Word64, CG.Type.Int64};
+  END IsInt;
+
+PROCEDURE IsSigned (t: Type.T): BOOLEAN =
+  (* whether t is an ordinal type that has negative values *)
+  VAR min, max: Target.Int;
+  BEGIN
+    RETURN Type.GetBounds (t, min, max) AND TInt.LT (min, TInt.Zero);
+  END IsSigned;
 
 PROCEDURE IsFloat (t: CG.Type): BOOLEAN =
   BEGIN

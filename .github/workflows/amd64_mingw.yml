@@ -61,7 +61,7 @@ jobs:
         echo "${{ env.CM3_INSTALL_MSYS }}/bin" >> $GITHUB_PATH
 
     - name: Fetch sources
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
 
     - name: Build everything
       run: |

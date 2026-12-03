@@ -1,8 +1,8 @@
 readonly TARGET = "AMD64_LINUX" % code generation target
 readonly GNU_PLATFORM = "amd64-linux" % "cpu-os" string for GNU
 
-SYSTEM_CC = "gcc -m64 -fPIC -g" % C compiler
-SYSTEM_CXXC = "g++ -m64 -fPIC -g" % C++ compiler
+SYSTEM_CC = "gcc -m64 -fPIC" % C compiler
+SYSTEM_CXXC = "g++ -m64 -fPIC" % C++ compiler
 
 % Sometimes stabs are incorrect for C.
 % But Dwarf interferes with m3gdb.
@@ -51,10 +51,7 @@ SYSTEM_LIBS{"LIBC"} += [ "-lquadmath" ]
 if defined("M3_USE_STACK_WALKER")
   % RTStackC.c and M3C.m3-generated files use C++ EH (catch/_M3Exc/throw),
   % so SYSTEM_CC must invoke the C++ compiler with -x c++.
-  % -Wno-return-type as on Darwin: a function that ends in a TRY whose
-  % handlers all RETURN is complete, but g++ cannot see that through the
-  % C++ try/catch M3C emits.
-  SYSTEM_CC = "g++ -g -m64 -fPIC -x c++ -Wno-return-type"
+  SYSTEM_CC = "g++ -m64 -fPIC -x c++"
   SYSTEM_LIBS{"UNWIND"} = [ "-lunwind-x86_64", "-lunwind" ]
 end
 

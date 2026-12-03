@@ -166,6 +166,8 @@ PROCEDURE EmitDeclaration (formal: Value.T;  types_only, param: BOOLEAN) =
     typename := M3ID.NoID;
     indirect := FALSE;
     trace    := 0;
+    repType  : Type.T;
+    uid      : INTEGER;
   BEGIN
     IF (types_only) THEN
       trace := trace * 10 + 1;
@@ -186,6 +188,7 @@ PROCEDURE EmitDeclaration (formal: Value.T;  types_only, param: BOOLEAN) =
       END;
     ELSIF (param) THEN
       trace := trace * 10 + 2;
+      uid := t.cg_type;
       IF indirect THEN (* lo-level pass by reference. *)
         trace := trace * 10 + 3;
         size  := Target.Address.size;
@@ -195,14 +198,25 @@ PROCEDURE EmitDeclaration (formal: Value.T;  types_only, param: BOOLEAN) =
          * specifying it here would miss the indirection *)
       ELSE (* lo-level pass by value. *)
         trace := trace * 10 + 4;
-        EVAL Type.CheckInfo (TypeOf (t), info);
+        (* A scalar formal is represented as its type less any BITS FOR,
+           as the variable for it in the procedure's body is
+           (Variable.Check, Variable.Declare).  Declared so here, a
+           caller's view of the parameter and the procedure's agree. *)
+        repType := TypeOf (t);
+        IF NOT Type.IsStructured (repType) THEN
+          repType := Type.StripPacked (repType);
+          Type.Compile (repType);
+          uid := Type.GlobalUID (repType);
+          Type.Typename (repType, typename);
+        END;
+        EVAL Type.CheckInfo (repType, info);
         size  := info.size;
         align := info.alignment;
         mtype := info.mem_type;
       END;
 
       EVAL CG.Declare_param (t.name, size, align, mtype,
-                             t.cg_type, in_memory := FALSE, up_level := FALSE,
+                             uid, in_memory := FALSE, up_level := FALSE,
                              f := CG.Maybe, typename := typename);
     ELSE (* This is part of debug info for a signature. *)
 
@@ -530,6 +544,16 @@ PROCEDURE DoCheckArgs (VAR cs       : Value.CheckState;
               (* we'll make a copy when it's generated *)
             END;
         END; (*case*)
+
+        IF ok AND ArrayType.LayoutsDiffer (t, actSemType) THEN
+          (* The formal would index the actual's storage (or a copy of it,
+             made as it stands) by its own layout, and find the wrong
+             elements, with no diagnostic. *)
+          Err (slots[i], "CM3 restriction: an array whose rows of "
+                         & "non-byte-aligned elements are padded cannot be "
+                         & "passed as an open array of them (2.3.2): ");
+          ok := FALSE;
+        END;
 
         (* check to see if it's a reference and needs an implicit NARROW,
            which may generate a nested procedure call... *)

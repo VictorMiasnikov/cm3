@@ -312,6 +312,14 @@ PROCEDURE Check (t: T;  VAR cs: Value.CheckState) =
       THEN t.repType := Type.Check (t.repType);
       ELSE t.repType := Type.Check (Type.StripPacked (type));
     END;
+    IF NOT t.packed_rep AND NOT Type.IsStructured (type) THEN
+      (* A scalar outside a record or array is represented as its type less
+         any BITS FOR (RepTypeOf), and that is how an assignment stores it.
+         So its size and its memory type are that type's, not the packed
+         type's: with BITS 16 FOR [-100 .. 100] a variable was stored as
+         eight bits and loaded as sixteen. *)
+      EVAL Type.CheckInfo (t.repType, info);
+    END;
     t.size     := info.size;
     t.align    := info.alignment;
     t.mem_type := info.mem_type;
@@ -429,10 +437,9 @@ PROCEDURE Load (t: T) =
         CG.Load_addr_of (t.cg_var, t.offset, CG.GCD(t.cg_align, t.offset));
       END;
     ELSE (* simple scalar *)
-      IF t.packed_rep  (* a WITH alias of a packed field or element *)
-        THEN EVAL Type.CheckInfo (RepTypeOf (t), type_info);
-        ELSE EVAL Type.CheckInfo (t.type, type_info);
-      END;
+      (* by its representation: a WITH alias of a packed field or element
+         keeps the packing, any other scalar is the type less it (Check) *)
+      EVAL Type.CheckInfo (RepTypeOf (t), type_info);
       IF (t.bss_var # NIL) THEN
         CG.Load
           (t.bss_var, 0, t.size, t.cg_align, type_info.alignment, t.stk_type);
@@ -597,7 +604,11 @@ PROCEDURE AllocGlobalVarSpace (t: T) =
       size  := Target.Address.size;
       align := Target.Address.align;
       varID := M3ID.Add (t.qualName & "_INDIRECT_");
-    ELSIF OpenArrayType.Is (initRepType) THEN
+    ELSIF OpenArrayType.Is (t.type) AND OpenArrayType.Is (initRepType) THEN
+      (* Only a variable that is itself an open array is a dope.  A fixed
+         array whose initial value is an open array constant
+         (VAR a: ARRAY [0..2] OF TEXT := Names) has its own size: with a
+         dope's it overlapped the next variable. *)
       size  := Target.Address.size
                + OpenArrayType.OpenDepth(initRepType) * Target.Integer.size;
       align := MAX (Target.Address.align, Target.Integer.align);
@@ -613,13 +624,26 @@ PROCEDURE AllocGlobalVarSpace (t: T) =
     t.allocated := TRUE;
   END AllocGlobalVarSpace;
 
+PROCEDURE DeclType (t: T): Type.T =
+(* The type t is declared to the back end with: the type it is represented
+   as, which Check takes its size and memory type from.  For a scalar that
+   is its type less any BITS FOR, unless t is an alias of a packed field
+   or element; a structure is its own type.  (Declared with the packed
+   type, a local BITS 16 FOR [-100 .. 100] was to the C back end a
+   variable of sixteen bits that the code stored and loaded as eight.) *)
+  BEGIN
+    IF t.packed_rep OR Type.IsStructured (t.type) THEN RETURN t.type END;
+    RETURN RepTypeOf (t);
+  END DeclType;
+
 (* Externally dispatched-to *)
 PROCEDURE Declare (t: T): BOOLEAN =
   VAR
     size       := t.size;
     align      := t.align;
-    typeUID    := Type.GlobalUID (t.type);
-    mtype      := Type.CGType (t.type, in_memory := TRUE);
+    declType   := DeclType (t);
+    typeUID    := Type.GlobalUID (declType);
+    mtype      := Type.CGType (declType, in_memory := TRUE);
     is_struct  := Type.IsStructured (t.type);
     externName :TEXT := NIL;
     externM3ID := M3ID.NoID;
@@ -627,6 +651,7 @@ PROCEDURE Declare (t: T): BOOLEAN =
     indirect_text := " ";
   BEGIN
     Type.Compile (t.type);
+    Type.Compile (declType);
 
     t.cg_var  := NIL;
     t.bss_var := NIL;
@@ -705,7 +730,7 @@ PROCEDURE Declare (t: T): BOOLEAN =
       ELSE
         (* simple parameter *)
         (** align := FindAlignment (align, size); **)
-        Type.Typename (TypeOf (t), typename);
+        Type.Typename (declType, typename);
       END;
 
       IF debug THEN

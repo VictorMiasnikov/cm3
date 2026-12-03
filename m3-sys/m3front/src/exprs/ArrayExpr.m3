@@ -660,15 +660,18 @@ PROCEDURE ConstSubscript
 (* EXPORTED: *) 
 PROCEDURE ShapeCheckNeeded (expr: Expr.T): BOOLEAN =
 (* PRE: If expr is an array constructor, it is top-level and Checked. *)
-(* If expr is an array constructor, assigning expr will require CT or RT array
-   shape check. (Otherwise, ArrayExpr will take care of shape checks.) *)
+(* Assigning expr requires a RT array shape check by the assignment.  That
+   is so unless expr is an array constructor that takes care of the shape
+   checks itself: any other array (a designator, a call, a named constant)
+   has the shape it has, and nothing else compares it with the assigned
+   variable's. *)
 (* Will look through a ConsExpr. *)
   VAR top: T;
   BEGIN
     top := ArrayConstrExpr (expr);
-    IF top = NIL THEN RETURN FALSE END;
+    IF top = NIL THEN RETURN TRUE END;
     <* ASSERT NOT top.isNested *>
-    IF top.isNamedConst THEN RETURN FALSE END;
+    IF top.isNamedConst THEN RETURN TRUE END;
     <* ASSERT top.state >= StateTyp.Representing *>
       (* ^So targetType is final. *)
     IF top.targetType = NIL THEN RETURN TRUE END;
@@ -1910,6 +1913,11 @@ PROCEDURE PrepRecurse
                 (* Copy in the arg value. *)
                 GenPushLHSEltsAddr (top, argFlatOffset, eltAlign);
                 CG.Push (argAddrVal);
+                IF argOpenDepth > 0 THEN
+                  (* argAddrVal is the address of arg's dope: its elements. *)
+                  CG.Boost_addr_alignment (Target.Address.align);
+                  CG.Open_elt_ptr (eltAlign);
+                END;
                 <* ASSERT argLevelInfo.staticLen >= 0 *>
                 CG.Copy (constrEltPack, overlap := FALSE);
                 IF Expr.CopyNeedsBarrier (wArgExpr) THEN
@@ -2075,7 +2083,11 @@ PROCEDURE PrepRecurse
 
 	    (* Gen code for ARRAY[dotSsVal] := ARRAY[argCt-1] *)
 	    WITH constrLevelInfo = top.levels^[depth] DO
-	      GenPushLHSEltsAddr (top, bitOffset := 0, eltAlign := eltAlign);
+	      GenPushLHSEltsAddr
+	        (top, selfFlatOffset,
+	         CG.GCD (top.topEltsAlign, selfFlatOffset MOD Target.Word.size));
+	      (* ^The elements of this constructor, which lie selfFlatOffset
+	         into those of top when it is nested. *)
 	      CG.Push (dotSsVal);
 	      ArrayType.GenIndex (constrLevelInfo.repType); (* Addr to store to. *)
 	      GenPushLHSEltsAddr (top, argFlatOffset, eltAlign);
@@ -2176,7 +2188,7 @@ PROCEDURE Compile (top: T; StaticOnly: BOOLEAN) =
 
 (* Externally dispatched-to: *)
 PROCEDURE GenLiteral
-  (top: T; globalOffset: INTEGER; <*UNUSED*>type: Type.T;
+  (top: T; globalOffset: INTEGER; type: Type.T;
    inConstArea: BOOLEAN) =
 (* PRE: top.depth = 0 *)
   VAR allocSize : INTEGER;
@@ -2204,8 +2216,16 @@ PROCEDURE GenLiteral
       top.containingUnit := Module.Current ();
       top.globalOffset := globalOffset;
       IF top.repOpenDepth <= 0
+         OR (type # NIL AND NOT OpenArrayType.Is (Type.StripPacked (type)))
       THEN (* No dope.  globalOffset leads to space in a static area that our
-              caller has allocated for the array elements. *)
+              caller has allocated for the array elements.
+              This is so too when top is represented as an open array but
+              the literal is wanted as the fixed array 'type': the value of
+              a named constant, ARRAY OF T {...}, initializing a variable of
+              a fixed array type.  The constant is represented once, with
+              dope, for its own declaration; here only its elements go into
+              the variable.  (A dope went there, over the variable's first
+              elements.) *)
         top.globalEltsOffset := globalOffset;
       ELSE (* globalOffset leads to space in a static area that our
               caller has allocated for the dope only.

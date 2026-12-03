@@ -95,9 +95,9 @@ proc configure_c_compiler() is
   % Clang assembler gives warnings for -fPIC, which appears meaningless (review for arm/arm64).
   %
   %SYSTEM_CC = "gcc -g -fPIC"
-  SYSTEM_CC = "clang++ -g -fPIC"
+  SYSTEM_CC = "g++ -fPIC"
   SYSTEM_CC = SYSTEM_CC & " -Wall"
-  SYSTEM_CC = SYSTEM_CC & " -Wno-error"
+  SYSTEM_CC = SYSTEM_CC & " -Werror"
   SYSTEM_CC = SYSTEM_CC & " -Wno-return-type"
   SYSTEM_CC = SYSTEM_CC & " -Wno-missing-braces"
   % A procedure that only calls itself is legal Modula-3 (c136).
@@ -212,8 +212,7 @@ proc configure_x11() is
     end
   end
   SYSTEM_LIBS{"X11"} = flags
-  SYSTEM_LIBS{"OPENGL"} = [ "-Wl,-dylib_file," & LIBGL_DYLIB & ":" & LIBGL_DYLIB,
-                            "-L/opt/X11/lib", "-lGLU", "-lGL", "-lXext" ]
+  SYSTEM_LIBS{"OPENGL"} = [ "-L/opt/X11/lib", "-lGLU", "-lGL" ]
 end
 
 proc configure_system_libs() is

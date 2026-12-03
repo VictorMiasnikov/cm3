@@ -92,8 +92,10 @@ T = M3CG_DoNothing.T OBJECT
         param_count := 0;
         static_link_id := M3ID.NoID;
         RTException_Raise_id := M3ID.NoID;
+        RTException_ResumeRaise_id := M3ID.NoID;
         RTHooks_AssertFailed_id := M3ID.NoID;
         RTHooks_Raise_id := M3ID.NoID;
+        RTHooks_ResumeRaise_id := M3ID.NoID;
         RTHooks_ReportFault_id := M3ID.NoID;
         RTHooks_ReportFault_imported_or_declared := FALSE;
         RTStack_ThrowM3Exc_id := M3ID.NoID;
@@ -1116,12 +1118,82 @@ BEGIN
     RETURN type;
 END packed_toPacked;
 
+(* The C type of a packed type.
+
+   Most packed types have their base's C type.  BITS 3 FOR [0..7] is a
+   UINT8, as [0..7] is; where it is a field of three bits, the field's
+   declaration says so (record_define), not the type.
+
+   There are two exceptions.  In each the packed type is larger than its
+   base wherever it is a whole variable, field or element, and its C type
+   has to be that size too, or an array or a record of it would be
+   declared smaller in C than it is.  PackedIsOtherCInteger and
+   PackedIsPaddedStruct say which types they are; packed_define declares
+   them, and CBitSize gives the size of what it declared. *)
+
+(* Whether C has an integer type of this many bits. *)
+PROCEDURE IsCIntegerSize(bit_size: INTEGER): BOOLEAN =
+BEGIN
+    RETURN bit_size = 8 OR bit_size = 16 OR bit_size = 32 OR bit_size = 64;
+END IsCIntegerSize;
+
+(* The first exception: an integer packed into a size that is not its
+   base's, where C has an integer type of that size.  [0..9] is 8 bits
+   and a UINT8.  BITS 16 FOR [0..9] is 16 bits, and is a UINT16: signed
+   or unsigned as its base is, and of its own size. *)
+PROCEDURE PackedIsOtherCInteger(type: Packed_t): BOOLEAN =
+VAR base := type.base_type;
+BEGIN
+    RETURN (cgtypeIsSignedInt[base.cgtype] OR cgtypeIsUnsignedInt[base.cgtype])
+        AND type.bit_size # base.bit_size
+        AND IsCIntegerSize(type.bit_size);
+END PackedIsOtherCInteger;
+
+(* The second exception: a record or an array packed into more bits than
+   it has, by a whole number of bytes.  BITS 64 FOR RECORD a, b: CHAR END
+   is a struct of the record and six more bytes. *)
+PROCEDURE PackedIsPaddedStruct(type: Packed_t): BOOLEAN =
+VAR base := type.base_type;
+BEGIN
+    RETURN (base.isRecord() OR base.isArray())
+        AND type.bit_size > base.bit_size
+        AND (type.bit_size - base.bit_size) MOD 8 = 0;
+END PackedIsPaddedStruct;
+
 PROCEDURE packed_define(type: Packed_t; self: T) =
 VAR x := self;
+    base := type.base_type;
+    signed: BOOLEAN;
+    cgtype: CGType;
+    rest_bytes: INTEGER;
 BEGIN
-    type.base_type.Define(self);
-    print(x, "typedef " & type.base_type.text & " " & type.text & ";\n");
+    base.Define(self);
+    IF PackedIsOtherCInteger(type) THEN
+        signed := cgtypeIsSignedInt[base.cgtype];
+        cgtype := SignedAndBitsToCGType[signed][type.bit_size];
+        print(x, "typedef " & cgtypeToText[cgtype] & " " & type.text & ";\n");
+    ELSIF PackedIsPaddedStruct(type) THEN
+        rest_bytes := (type.bit_size - base.bit_size) DIV 8;
+        print(x, "typedef struct{" & base.text & " _base;UINT8 _rest["
+                 & IntToDec(rest_bytes) & "];} " & type.text & ";\n");
+    ELSE
+        print(x, "typedef " & base.text & " " & type.text & ";\n");
+    END;
 END packed_define;
+
+(* The size in bits of the C type that Define gives 'type'.  That is
+   type.bit_size, except for a packed type that has its base's C type. *)
+PROCEDURE CBitSize(type: Type_t): INTEGER =
+VAR packed: Packed_t;
+BEGIN
+    IF NOT type.isPacked() THEN RETURN type.bit_size END;
+    packed := type.toPacked();
+    IF packed.base_type = NIL THEN RETURN type.bit_size END;
+    IF PackedIsOtherCInteger(packed) OR PackedIsPaddedStruct(packed) THEN
+        RETURN type.bit_size;
+    END;
+    RETURN CBitSize(packed.base_type);
+END CBitSize;
 
 PROCEDURE packed_canBeDefined(type: Packed_t; self: T): BOOLEAN =
 BEGIN
@@ -1374,6 +1446,14 @@ BEGIN
                 int_type := 8;
             END;
             print(x, BitsToUInt[int_type] & " " & name & ":" & IntToDec(field.bit_size) & ";\n");
+        ELSIF field.bit_size > 0 AND CBitSize(field.type) # field.bit_size THEN
+            (* A field of a packed type whose C type is not the field's
+               size: BITS 24 FOR CHAR is a UCHAR, there being no C integer
+               of three bytes.  As that the struct would be smaller than
+               the record.  The field is its bytes.  (Not a field of no
+               size, such as an empty record: it stays a member of its
+               type, there being no array of no bytes.) *)
+            print(x, "UINT8 " & name & "[" & IntToDec(field.bit_size DIV 8) & "];\n");
         ELSE
             print(x, field.type.text & " " & name & ";\n");
         END;
@@ -1406,8 +1486,22 @@ BEGIN
         Err(x, "failed to declare record to correct size");
     END;
     print(x, "};");
+    SizeCheck(x, record.base_text, bit_size);
     endif(x);
 END record_define;
+
+(* Variables are declared with these struct types and accessed at the
+   offsets of their Modula-3 types.  A struct smaller than its type (a
+   member whose C type is narrower than the field) makes such an access run
+   past the variable.  Have the C compiler refuse it. *)
+PROCEDURE SizeCheck(x: T; base_text: TEXT; bit_size: INTEGER) =
+BEGIN
+    IF bit_size > 0 THEN
+        print(x, "typedef char " & base_text & "_size[sizeof(struct "
+                 & base_text & ")>=" & IntToDec((bit_size + 7) DIV 8)
+                 & "?1:-1];");
+    END;
+END SizeCheck;
 
 TYPE Subrange_t = Ordinal_t OBJECT
     min: Target.Int := TInt.Zero;
@@ -1529,6 +1623,10 @@ OVERRIDES
     canBeDefined := fixedArray_canBeDefined;
 END;
 
+(* The largest array, in bytes, that every C compiler M3C's output goes to
+   will declare: Visual C++'s limit, on 64-bit targets as well. *)
+CONST MaxCArrayBytes = 16_7FFFFFFF;
+
 PROCEDURE fixedArray_define(type: FixedArray_t; x: T) =
 BEGIN
     type.element_type.Define(x);
@@ -1536,10 +1634,38 @@ BEGIN
     ifndef(x, type.base_text, "//1"); (* ifdef so multiple files can be concatenated and compiled at once *)
 
     print(x, "/*fixedArray_define*/struct " & type.base_text & "{");
-    print(x, type.element_type.text);
-    print(x, " _elts[");
-    print(x, IntToDec(type.bit_size DIV type.element_type.bit_size));
+    IF (type.bit_size + 7) DIV 8 > MaxCArrayBytes THEN
+        (* Larger than Visual C++ will declare (error C2148: "total size
+           of array must not exceed 0x7fffffff bytes", on 64-bit targets
+           too).  Such an array is only ever reached through a reference
+           (UNTRACED REF ARRAY [0 .. LAST (INTEGER) DIV 8] OF CHAR), and
+           M3C addresses its elements by offset, never as _elts[i], so the
+           struct need only exist: it is declared with one element, and
+           without the size check. *)
+        print(x, "UINT8 _elts[1];};");
+        endif(x);
+        RETURN;
+    END;
+    IF CBitSize(type.element_type) # type.element_type.bit_size
+       OR type.element_type.bit_size MOD 8 # 0
+       OR type.bit_size < type.element_type.bit_size
+       OR type.bit_size MOD type.element_type.bit_size # 0 THEN
+        (* Elements of a width their C type does not have (BITS 12 FOR
+           ..., BITS 24 FOR ...): so many of that C type are not the
+           array's size.  The array is its bytes.  So is an array of no
+           elements (ARRAY [1 .. 0] OF R): Type_Init gives a type of no
+           size a word, which is none of an element larger than that, and
+           a struct of an array of none has no size in C and one byte in
+           C++. *)
+        print(x, "UINT8 _elts[");
+        print(x, IntToDec((type.bit_size + 7) DIV 8));
+    ELSE
+        print(x, type.element_type.text);
+        print(x, " _elts[");
+        print(x, IntToDec(type.bit_size DIV type.element_type.bit_size));
+    END;
     print(x, "];};");
+    SizeCheck(x, type.base_text, type.bit_size);
     endif(x);
 END fixedArray_define;
 
@@ -2229,11 +2355,16 @@ BEGIN
     IF c_text # NIL THEN
         RETURN c_text;
     END;
+    (* Parenthesized, operand and all: the operand may itself be an
+       operation written without parentheses, such as a shift, and a
+       cast or another operator would then bind to its first operand
+       only.  LOOPHOLE of Long.RightShift (a, 60) to INTEGER was
+       "(INT64)((UINT64)(a))>>60", an arithmetic shift (#1521). *)
     IF c_unop_text # NIL THEN
-        RETURN c_unop_text & left.CText();
+        RETURN "(" & c_unop_text & "(" & left.CText() & "))";
     END;
     IF c_binop_text # NIL THEN
-        RETURN left.CText() & c_binop_text & right.CText();
+        RETURN "(" & left.CText() & c_binop_text & right.CText() & ")";
     END;
     RETURN NIL;
 END Expr_CText;
@@ -2333,6 +2464,9 @@ TYPE Proc_t = M3CG.Proc OBJECT
     callingConvention: CallingConvention;
     exported := FALSE;
     imported := FALSE;
+    external := FALSE;  (* <*EXTERNAL*>: C's conventions for records (#1539, #1218) *)
+    c_result := -1;     (* external: the hidden "_return" parameter's index, if its
+                           record result is returned as C returns it *)
     parent: Proc_t := NIL;
     params: REF ARRAY OF Var_t(*Param_t*);
     locals: RefSeq.T := NIL; (* Var_t *)
@@ -2434,6 +2568,7 @@ VAR name := proc.name;
                                AND parameter_count = 3;
     is_setjmp := is_common_not_void AND parameter_count = 1 AND name = self.setjmp_id;
     is_alloca := is_common_not_void AND parameter_count = 1 AND name = self.alloca_id;
+    is_ResumeRaise := FALSE;
 BEGIN
     (* Omit a few prototypes that the frontend might have slightly wrong,
        e.g. alloca(unsigned int vs. unsigned long vs. unsigned long long)
@@ -2457,7 +2592,16 @@ BEGIN
     IF is_RTHooks_ReportFault THEN
         self.RTHooks_ReportFault_imported_or_declared := TRUE;
     END;
-    proc.no_return := is_RTHooks_AssertFailed OR is_RTHooks_ReportFault OR proc.is_RTException_Raise OR proc.is_RTHooks_Raise;
+    (* ResumeRaise re-raises an exception from a FINALLY clause, or from
+       the handlers of a TRY EXCEPT none of which matched it, and does not
+       return, as Raise does not.  Without that the C compiler sees a path
+       from every such TRY to the end of its function ("control reaches
+       end of non-void function" where the function returns from inside
+       the TRY). *)
+    is_ResumeRaise := is_common_void AND parameter_count = 1
+                      AND (name = self.RTHooks_ResumeRaise_id
+                           OR name = self.RTException_ResumeRaise_id);
+    proc.no_return := is_RTHooks_AssertFailed OR is_RTHooks_ReportFault OR proc.is_RTException_Raise OR proc.is_RTHooks_Raise OR is_ResumeRaise;
     IF proc.no_return THEN
         no_return(self);
     END;
@@ -3190,6 +3334,8 @@ BEGIN
     self.RTHooks_ReportFault_id := M3ID.Add("RTHooks__ReportFault");
     self.RTHooks_Raise_id := M3ID.Add("RTHooks__Raise");
     self.RTException_Raise_id := M3ID.Add("RTException__Raise");
+    self.RTHooks_ResumeRaise_id := M3ID.Add("RTHooks__ResumeRaise");
+    self.RTException_ResumeRaise_id := M3ID.Add("RTException__ResumeRaise");
     self.RTHooks_AssertFailed_id := M3ID.Add("RTHooks__AssertFailed");
     self.RTStack_ThrowM3Exc_id := M3ID.Add("RTStack__ThrowM3Exc");
     SuppressLineDirective(self, 1, "begin_unit");
@@ -3476,7 +3622,7 @@ BEGIN
     END;
 
     Assert (x, bit_size = 8 OR bit_size = 16 OR bit_size = 32, "bit_size = 8 OR bit_size = 16 OR bit_size = 32");
-    Assert (x, element_count > 0, "element_count > 0");
+    Assert (x, element_count >= 0, "element_count >= 0");  (* {} has none *)
     Assert (x, self.enum = NIL, "self.enum = NIL");
     Assert (x, self.enum_value = -1, "self.enum_value = -1");
 
@@ -3494,6 +3640,11 @@ BEGIN
     END;
     Assert (x, self.enum = NIL, "self.enum = NIL");
     Assert (x, self.enum_value = -1, "self.enum_value = -1");
+    IF element_count = 0 THEN
+      (* no declare_enum_elt follows to complete it *)
+      x.Type_Init(enum);
+      RETURN;
+    END;
     self.enum := enum;
     self.enum_element_count := element_count;
     self.enum_value := 0;
@@ -4880,12 +5031,13 @@ BEGIN
     IF Text.Equal(Target.System_name, "AMD64_LINUX") THEN
       text[ConvertOp.Round] :=
         "#ifndef m3_round\n#define m3_round m3_round\n" &
-        "_Float128 __cdecl roundq(_Float128);\n" &
         "_Float128 __cdecl truncq(_Float128);\n" &
         "static INT64 __stdcall m3_round(EXTENDED f) {\n" &
-        " EXTENDED d = f - truncq(f);\n" &
-        " if (d == 0.5 || d == -0.5) return (INT64)(2 * roundq(f / 2));\n" &
-        " return (INT64)roundq(f); }\n" &
+        " EXTENDED t = truncq(f), d = f - t;\n" &
+        " int odd = t != 2 * truncq(t / 2);\n" &
+        " if (d > 0.5 || (d == 0.5 && odd)) t += 1;\n" &
+        " else if (d < -0.5 || (d == -0.5 && odd)) t -= 1;\n" &
+        " return (INT64)t; }\n" &
         "#endif";
       text[ConvertOp.Trunc] :=
         "#ifndef m3_trunc\n#define m3_trunc m3_trunc\n" &
@@ -4908,12 +5060,13 @@ BEGIN
     ELSE
       text[ConvertOp.Round] :=
         "#ifndef m3_round\n#define m3_round m3_round\n" &
-        "double __cdecl round(double);\n" &
         "double __cdecl trunc(double);\n" &
         "static INT64 __stdcall m3_round(EXTENDED f) {\n" &
-        " EXTENDED d = f - trunc(f);\n" &
-        " if (d == 0.5 || d == -0.5) return (INT64)(2 * round(f / 2));\n" &
-        " return (INT64)round(f); }\n" &
+        " EXTENDED t = trunc(f), d = f - t;\n" &
+        " int odd = t != 2 * trunc(t / 2);\n" &
+        " if (d > 0.5 || (d == 0.5 && odd)) t += 1;\n" &
+        " else if (d < -0.5 || (d == -0.5 && odd)) t -= 1;\n" &
+        " return (INT64)t; }\n" &
         "#endif";
       text[ConvertOp.Trunc] :=
         "#ifndef m3_trunc\n#define m3_trunc m3_trunc\n" &
@@ -5179,11 +5332,12 @@ PROCEDURE Imports_import_procedure(
     return_type: CGType;
     callingConvention: CallingConvention;
     return_typeid: TypeUID;
-    return_typename: Name): M3CG.Proc =
+    return_typename: Name;
+    external: BOOLEAN): M3CG.Proc =
 BEGIN
     ReplaceName (self.self, name);
     ReplaceName (self.self, return_typename);
-    RETURN import_procedure(self.self, name, parameter_count, return_type, callingConvention, return_typeid, return_typename);
+    RETURN import_procedure(self.self, name, parameter_count, return_type, callingConvention, return_typeid, return_typename, external);
 END Imports_import_procedure;
 
 PROCEDURE Imports_declare_param(
@@ -5444,10 +5598,17 @@ BEGIN
     RETURN " /* Param_Type2 */ " & cgtypeToText[var.cgtype];
 END Param_Type;
 
+PROCEDURE ExternalByValue (var: Var_t): BOOLEAN =
+(* A record VALUE parameter of an <*EXTERNAL*> procedure, a C function,
+   is passed by value, as C passes it (#1539). *)
+BEGIN
+    RETURN var.cgtype = CGType.Struct AND var.proc # NIL AND var.proc.external;
+END ExternalByValue;
+
 PROCEDURE Param_Name(var: Var_t): TEXT =
 VAR struct := "";
 BEGIN
-    IF var.cgtype = CGType.Struct AND NOT PassStructsByValue THEN
+    IF var.cgtype = CGType.Struct AND NOT PassStructsByValue AND NOT ExternalByValue (var) THEN
         struct := "_param_struct_pointer_";
     END;
     RETURN struct & NameT(var.name);
@@ -5456,7 +5617,7 @@ END Param_Name;
 PROCEDURE Param_Declare(var: Var_t): TEXT =
 VAR struct := " ";
 BEGIN
-    IF NOT PassStructsByValue AND var.cgtype = CGType.Struct THEN
+    IF NOT PassStructsByValue AND var.cgtype = CGType.Struct AND NOT ExternalByValue (var) THEN
         struct := "*";
     END;
     RETURN var.Type() & struct & var.Name();
@@ -5526,15 +5687,16 @@ BEGIN
     IF proc.omit_prototype THEN
       RETURN "";
     END;
-    IF NUMBER (params^) = 0 THEN
+    IF NUMBER (params^) - ORD (proc.c_result >= 0) = 0 THEN
         text := text & "(void)";
     ELSIF NOT ansi AND NOT define_kr THEN
         text := text & "()";
     ELSE
         text := text & "(\n  ";
         FOR i := FIRST(params^) TO LAST(params^) DO
+          IF i # proc.c_result THEN  (* an external's record result: returned *)
             WITH param = params[i] DO
-                IF i # LAST(params^) THEN
+                IF i # LAST(params^) AND NOT (i + 1 = LAST(params^) AND proc.c_result = i + 1) THEN
                     after_param := ",\n  ";
                 ELSE
                     after_param := ")";
@@ -5546,6 +5708,7 @@ BEGIN
                     kr_part2 := kr_part2 & "    " & param.Type() & " " & param.Name() & ";\n";
                 END;
             END;
+          END;
         END;
     END;
     RETURN text & kr_part2;
@@ -5570,6 +5733,43 @@ BEGIN
     END;
 END no_return;
 
+PROCEDURE IsReturnName (name: Name): BOOLEAN =
+VAR t := NameT (name);
+BEGIN
+    RETURN t # NIL AND (Text.Equal (t, "_return")
+                        OR Text.Length (t) > 10 AND Text.Equal (Text.Sub (t, 0, 10), "_return_L_"));
+END IsReturnName;
+
+PROCEDURE ExternalResult (self: T;  proc: Proc_t) =
+(* An <*EXTERNAL*> procedure is a C function: a record it returns, which
+   m3front passes back through the hidden "_return" parameter (of an
+   indirect type to the record), is the C function's own result (#1218). *)
+VAR type: Type_t := NIL;
+BEGIN
+    IF proc.return_type # CGType.Void THEN RETURN END;
+    FOR i := FIRST (proc.params^) TO LAST (proc.params^) DO
+        WITH param = proc.params[i] DO
+            (* m3front's "_return", which M3C has made unique ("_return_L_34") *)
+            IF IsReturnName (param.name) AND param.cgtype = CGType.Addr
+              AND ResolveType (self, param.typeid, type)
+              AND ISTYPE (type, PointerOrTypename_t) THEN
+                WITH ptr = NARROW (type, PointerOrTypename_t) DO
+                    (* the record's type: linked, or only named so far *)
+                    IF ptr.refers_to_type # NIL AND ptr.refers_to_type.text # NIL THEN
+                        proc.return_type_text := ptr.refers_to_type.text;
+                    ELSIF ptr.refers_to_typeid # 0 THEN
+                        proc.return_type_text := TypeIDToText (ptr.refers_to_typeid);
+                    ELSE
+                        RETURN;
+                    END;
+                    proc.c_result := i;
+                    RETURN;
+                END;
+            END;
+        END;
+    END;
+END ExternalResult;
+
 PROCEDURE last_param(self: T) =
 (* TODO do this later, after MarkUsed *)
 VAR proc := self.param_proc;
@@ -5593,6 +5793,8 @@ BEGIN
             M3ID.NoID (* typename TODO combine with previous *)), Var_t);
         param.used := TRUE;
     END;
+
+    IF proc.external THEN ExternalResult (self, proc) END;
 
     prototype := function_prototype(proc, FunctionPrototype_t.Declare) & ARRAY BOOLEAN OF TEXT{";\n", " M3_ATTRIBUTE_NO_RETURN;\n"}[proc.no_return];
 
@@ -6169,7 +6371,8 @@ PROCEDURE import_procedure(
     self: T; name: Name; parameter_count: INTEGER;
     return_type: CGType; callingConvention: CallingConvention;
     return_typeid: TypeUID;
-    return_typename: Name): M3CG.Proc =
+    return_typename: Name;
+    external: BOOLEAN): M3CG.Proc =
 VAR proc: Proc_t := NIL;
 BEGIN
     IF debug_verbose THEN
@@ -6187,6 +6390,7 @@ BEGIN
 
     proc := NEW(Proc_t, name := name, parameter_count := parameter_count,
                 return_type := return_type, imported := TRUE,
+                external := external,
                 return_type_text := TypeText (self, return_type, return_typeid, return_typename),
                 callingConvention := callingConvention).Init(self);
 
@@ -6597,7 +6801,15 @@ BEGIN
         print(self, "default:assert(!\"case_jump hit default\");\n");
     END;
     FOR i := FIRST(labels) TO LAST(labels) DO
-        print(self, "case " & IntToDec(i) & ":goto L" & LabelToText(labels[i]) & ";\n");
+        (* s0 is in range, so the last case may as well be the default: then
+           the C compiler sees no path past the switch, which it otherwise
+           takes to reach the end of a function that ends in a TYPECASE
+           with no ELSE ("control reaches end of non-void function"). *)
+        IF i = LAST(labels) AND NOT CaseDefaultAssertFalse THEN
+            print(self, "case " & IntToDec(i) & ":default:goto L" & LabelToText(labels[i]) & ";\n");
+        ELSE
+            print(self, "case " & IntToDec(i) & ":goto L" & LabelToText(labels[i]) & ";\n");
+        END;
     END;
     print(self, "}");
     pop(self);
@@ -7983,8 +8195,9 @@ BEGIN
     s0 := cast(s0, type := CGType.Addr, type_text := type_text);
 
     <* ASSERT NOT PassStructsByValue *> (* needs work *)
-    IF PassStructsByValue THEN
-        s0 := Deref(s0);
+    IF PassStructsByValue
+      OR NOT self.in_call_indirect AND self.proc_being_called.external THEN
+        s0 := Deref(s0);  (* by value: to a C function (#1539) *)
     ELSE
       s0.cgtype := CGType.Addr; (* set type for indirect call function pointer cast *)
     END;
@@ -8019,7 +8232,10 @@ VAR comma, t1, t2, t3, t4 := "";
     types := self.proc_being_called.params;
     values := self.params;
     abort_in_call := self.abort_in_call;
+    c_result := -1;  c_dest: TEXT := NIL;
+    result_text := self.proc_being_called.return_type_text;
 BEGIN
+  IF direct THEN c_result := self.proc_being_called.c_result END;
   <* ASSERT self.in_proc_call *>
 
   self.abort_in_call := FALSE;
@@ -8070,17 +8286,24 @@ BEGIN
       END;
       INC(index);
     END;
-    proc := proc & comma & t1 & t2 & t3 & NARROW (values.remlo(), Expr_t).CText () & t4;
-    IF abort_in_call THEN
-      comma := ";\n ";
+    IF direct AND NOT abort_in_call AND index - 1 = c_result THEN
+      (* an external's record result: assigned from the call, not passed *)
+      c_dest := NARROW (values.remlo(), Expr_t).CText ();
     ELSE
-      comma := ",\n ";
+      proc := proc & comma & t1 & t2 & t3 & NARROW (values.remlo(), Expr_t).CText () & t4;
+      IF abort_in_call THEN
+        comma := ";\n ";
+      ELSE
+        comma := ",\n ";
+      END;
     END;
   END;
   self.proc_being_called := self.dummy_proc;
   self.in_proc_call := FALSE; (* call cannot be nested *)
   IF abort_in_call THEN
     print(self, proc & ";\n");
+  ELSIF c_dest # NIL THEN
+    print(self, "*(" & result_text & "*)(" & c_dest & ") = " & proc & ");\n");
   ELSIF type = CGType.Void THEN
     print(self, proc & ");\n"); (* print, do not push *)
   ELSE
