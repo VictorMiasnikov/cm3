@@ -1,4 +1,0 @@
-import ("libm3")
-import ("arithmetic")
-implementation ("MuellerRat")
-program ("MuellerRat")
