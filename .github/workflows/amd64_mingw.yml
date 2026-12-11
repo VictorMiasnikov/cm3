@@ -8,11 +8,11 @@ on:
         required: false
         type: string
       release:
-        default: https://github.com/VictorMiasnikov/cm3/releases/download/d5.12.2-ZZYYXX-20261101
+        default: https://github.com/modula3/cm3/releases/download/d5.12.3
         required: false
         type: string
       bootstrap:
-        default: cm3-boot-AMD64_NT-d5.12.2-ZZYYXX-20261101.7z
+        default: cm3-boot-AMD64_NT-d5.12.3.7z
         required: false
         type: string
 
@@ -72,29 +72,6 @@ jobs:
       run: |
         python3 scripts/concierge.py full-upgrade all -m3gdb -caltech-other -caltech-parser -m3-scheme
 
-#   - name: Run compiler validation suite
-#     continue-on-error: true
-#     run: |
-#       export PATH="${CM3_INSTALL}/bin:${PATH}"
-#       cm3 -DHTML
-#     working-directory: m3-sys/m3tests
-
-#   - name: Check m3tests against known failures
-#     continue-on-error: true
-#     if: ${{ !cancelled() }}
-#     run: |
-#       python3 m3-sys/m3tests/check-results.py m3-sys/m3tests/m3tests-results.xml "m3-sys/m3tests/known-failures/${CM3_TARGET}-c"
-
-#   - name: Generate test report
-#     continue-on-error: true
-#     uses: dorny/test-reporter@v3
-#     with:
-#       name: ${{ format('m3tests ({0}, {1})', env.CM3_TARGET, matrix.backend) }}
-#       fail-on-error: false
-#       max-annotations: 49
-#       path: m3-sys/m3tests/m3tests-results.xml
-#       reporter: java-junit
-
     - name: Package build artifacts
       continue-on-error: true
       run: |
@@ -105,14 +82,21 @@ jobs:
       shell: msys2 {0}
         7z a -t7z "${GITHUB_WORKSPACE}/${ARCHIVE_NAME}" .
 
-    - name: Generate test report
-      uses: dorny/test-reporter@v3
+    - name: Upload build artifacts
+      continue-on-error: true
+      uses: actions/upload-artifact@v6
       with:
-        name: ${{ format('m3tests ({0}, {1})', env.CM3_TARGET, matrix.backend) }}
-        fail-on-error: false
-        max-annotations: 49
-        path: m3-sys/m3tests/m3tests-results.xml
-        reporter: java-junit
+        name: cm3-build-${{ env.CM3_TARGET }}
+        path: ${{ env.ARCHIVE_NAME }}
+        if-no-files-found: error
+        retention-days: 77
+
+    - name: Run compiler validation suite
+      continue-on-error: true
+      run: |
+        export PATH="${CM3_INSTALL}/bin:${PATH}"
+        cm3 -DHTML
+      working-directory: m3-sys/m3tests
 
     - name: Generate test report
       uses: dorny/test-reporter@v3
@@ -127,11 +111,3 @@ jobs:
       if: ${{ !cancelled() }}
       run: |
         python3 m3-sys/m3tests/check-results.py m3-sys/m3tests/m3tests-results.xml "m3-sys/m3tests/known-failures/${CM3_TARGET}-c"
-    - name: Upload build artifacts
-      continue-on-error: true
-      uses: actions/upload-artifact@v6
-      with:
-        name: cm3-build-${{ env.CM3_TARGET }}
-        path: ${{ env.ARCHIVE_NAME }}
-        if-no-files-found: error
-        retention-days: 77

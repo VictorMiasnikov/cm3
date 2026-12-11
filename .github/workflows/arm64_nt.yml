@@ -13,11 +13,11 @@ on:
         required: false
         type: string
       release:
-        default: https://github.com/modula3/cm3/releases/download/d5.12.2
+        default: https://github.com/modula3/cm3/releases/download/d5.12.3
         required: false
         type: string
       bootstrap:
-        default: cm3-boot-ARM64_NT-d5.12.2.7z
+        default: cm3-boot-ARM64_NT-d5.12.3.7z
         required: false
         type: string
 
@@ -98,3 +98,20 @@ jobs:
         path: dumps
         if-no-files-found: ignore
         retention-days: 14
+
+    - name: Package build artifacts
+      run: |
+        set ARCHIVE_NAME=cm3-%CM3_TARGET%.7z
+        echo ARCHIVE_NAME=%ARCHIVE_NAME%>>%GITHUB_ENV%
+        echo Creating archive %ARCHIVE_NAME% from %CM3_INSTALL%...
+        cd /d "%CM3_INSTALL%"
+        7z a -t7z "%GITHUB_WORKSPACE%\%ARCHIVE_NAME%" .
+      shell: cmd
+
+    - name: Upload build artifacts
+      uses: actions/upload-artifact@v6
+      with:
+        name: cm3-build-${{ env.CM3_TARGET }}
+        path: ${{ env.ARCHIVE_NAME }}
+        if-no-files-found: error
+        retention-days: 77
