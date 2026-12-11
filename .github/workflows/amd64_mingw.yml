@@ -79,7 +79,6 @@ jobs:
         echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> $GITHUB_ENV
         echo "Creating archive $ARCHIVE_NAME from ${CM3_INSTALL_MSYS}..."
         cd "${CM3_INSTALL_MSYS}"
-      shell: msys2 {0}
         7z a -t7z "${GITHUB_WORKSPACE}/${ARCHIVE_NAME}" .
 
     - name: Upload build artifacts
@@ -87,14 +86,14 @@ jobs:
       uses: actions/upload-artifact@v6
       with:
         name: cm3-build-${{ env.CM3_TARGET }}
-        path: ${{ env.ARCHIVE_NAME }}
+        path: ${{ github.workspace }}/${{ env.ARCHIVE_NAME }}
         if-no-files-found: error
         retention-days: 77
 
     - name: Run compiler validation suite
       continue-on-error: true
       run: |
-        export PATH="${CM3_INSTALL}/bin:${PATH}"
+        export PATH="${CM3_INSTALL_MSYS}/bin:${PATH}"
         cm3 -DHTML
       working-directory: m3-sys/m3tests
 
