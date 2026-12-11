@@ -33,16 +33,63 @@ jobs:
 
     steps:
     # Homebrew no longer has bottles for Intel macOS, so a brew install here
-    # compiled ~17 formulae from source (40 minutes).  This job builds
-    # headless and takes CMake and Ninja from PyPI wheels; the GUI packages
-    # are built on ARM64_DARWIN, where bottles exist.
-    - name: Install prerequisites
+    # compiled ~17 formulae from source (40 minutes).  MacPorts ships binary
+    # archives for Intel macOS, so the X11 libraries install in seconds;
+    # CMake and Ninja still come from PyPI wheels.
+    - name: Install prerequisites (MacPorts)
       run: |
-        brew update
-        brew install xquartz libxft libxaw
+        # 1. Install MacPorts (provides binary packages for Intel macOS)
+        curl -fLO https://github.com/macports/macports-base/releases/download/v2.10.5/MacPorts-2.10.5-15-Sequoia.pkg
+        sudo installer -pkg MacPorts-2.10.5-15-Sequoia.pkg -target /
+
+        # 2. Install XQuartz for the X11 display server
+        curl -fLO https://github.com/XQuartz/XQuartz/releases/download/XQuartz-2.8.5/XQuartz-2.8.5.pkg
+        sudo installer -pkg XQuartz-2.8.5.pkg -target /
+
+        # 3. Add MacPorts and XQuartz to PATH and PKG_CONFIG_PATH
+        echo "/opt/local/bin" >> $GITHUB_PATH
+        echo "/opt/X11/bin" >> $GITHUB_PATH
+        echo "PKG_CONFIG_PATH=/opt/local/lib/pkgconfig:/opt/X11/lib/pkgconfig" >> $GITHUB_ENV
+
+        # 4. Initialize MacPorts and install X11 libraries (downloads binaries, fast!)
+        sudo /opt/local/bin/port selfupdate
+        sudo /opt/local/bin/port install xorg-libXaw xorg-libXft
+
+        # 5. Install CMake and Ninja from PyPI
         python3 -m venv "$RUNNER_TEMP/tools"
         "$RUNNER_TEMP/tools/bin/pip" install --quiet cmake ninja
         echo "$RUNNER_TEMP/tools/bin" >> $GITHUB_PATH
+
+    # --- Alternative: bare XQuartz (no MacPorts) ------------------------
+    # - name: Install prerequisites
+    #   run: |
+    #     # 1. Install XQuartz (includes libXft, libXaw, and X11 server)
+    #     curl -fLO https://github.com/XQuartz/XQuartz/releases/download/XQuartz-2.8.5/XQuartz-2.8.5.pkg
+    #     sudo installer -pkg XQuartz-2.8.5.pkg -target /
+    #
+    #     # 2. Point pkg-config and compilers to XQuartz libraries
+    #     echo "/opt/X11/bin" >> $GITHUB_PATH
+    #     echo "PKG_CONFIG_PATH=/opt/X11/lib/pkgconfig" >> $GITHUB_ENV
+    #     echo "LDFLAGS=-L/opt/X11/lib" >> $GITHUB_ENV
+    #     echo "CPPFLAGS=-I/opt/X11/include" >> $GITHUB_ENV
+    #
+    #     # 3. Install CMake and Ninja from PyPI
+    #     python3 -m venv "$RUNNER_TEMP/tools"
+    #     "$RUNNER_TEMP/tools/bin/pip" install --quiet cmake ninja
+    #     echo "$RUNNER_TEMP/tools/bin" >> $GITHUB_PATH
+
+    # --- Alternative: Homebrew ------------------------------------------
+    # Homebrew no longer has bottles for Intel macOS, so a brew install here
+    # compiled ~17 formulae from source (40 minutes).  This job builds
+    # headless and takes CMake and Ninja from PyPI wheels; the GUI packages
+    # are built on ARM64_DARWIN, where bottles exist.
+    # - name: Install prerequisites
+    #   run: |
+    #     brew update
+    #     brew install xquartz libxft libxaw
+    #     python3 -m venv "$RUNNER_TEMP/tools"
+    #     "$RUNNER_TEMP/tools/bin/pip" install --quiet cmake ninja
+    #     echo "$RUNNER_TEMP/tools/bin" >> $GITHUB_PATH
 
     - name: Define install location
       run: |
