@@ -53,7 +53,7 @@ jobs:
 
         # 4. Initialize MacPorts and install X11 libraries (downloads binaries, fast!)
         sudo /opt/local/bin/port selfupdate
-        sudo /opt/local/bin/port install xorg-libXaw xorg-libXft
+        sudo /opt/local/bin/port install xorg-libXaw Xft2
 
         # 5. Install CMake and Ninja from PyPI
         python3 -m venv "$RUNNER_TEMP/tools"
