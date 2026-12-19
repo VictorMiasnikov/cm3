@@ -715,7 +715,7 @@ TYPE
 
 VAR (* for "Compiler.ThisException()" *)
   tos   : INTEGER := 0;
-  stack_of_TryStmt_m3 : ARRAY [0..50] OF HandlerInfo;
+  stack : ARRAY [0..50] OF HandlerInfo;
 
 PROCEDURE PushHandler (info: CG.Var;  offset: INTEGER;   direct: BOOLEAN;
                        maybeCode := FALSE) =
@@ -732,7 +732,7 @@ PROCEDURE PushHandler (info: CG.Var;  offset: INTEGER;   direct: BOOLEAN;
 PROCEDURE PopHandler () =
   BEGIN
     DEC (tos);
-    stack_of_TryStmt_m3[tos].info := NIL;
+    stack[tos].info := NIL;
   END PopHandler;
 
 PROCEDURE InHandler (): BOOLEAN =
@@ -743,7 +743,7 @@ PROCEDURE InHandler (): BOOLEAN =
 PROCEDURE LoadInfoPtr () =
   BEGIN
     IF (tos <= 0) THEN  CG.Load_nil ();  RETURN;  END;
-    WITH z = stack_of_TryStmt_m3[tos-1] DO
+    WITH z = stack[tos-1] DO
       IF z.direct THEN
         CG.Load_addr_of (z.info, z.offset, Target.Address.align);
       ELSE
