@@ -845,7 +845,7 @@ PROCEDURE SuspendOthers () =
   BEGIN
     EnterCriticalSection(ADR(activeLock));
 
-    (* <* ASSERT suspend_cnt = 0 *> *)
+    <* ASSERT suspend_cnt = 0 *>
     INC (suspend_cnt);
     IF suspend_cnt # 1 THEN
       RETURN
@@ -873,25 +873,21 @@ PROCEDURE SuspendOthers () =
              *     ResumeThread(thread1)
              *   }
              *)
-  	    IF GetThreadContext(act.handle, act.context) # 0 THEN 
-  	      act.stackPointer := StackPointerFromContext(act.context);
-              IF act.heapState.inCritical = 0 THEN
-                INC(act.suspendCount);
-                <* ASSERT act.suspendCount = 1 *>
-                SetState(act, ActState.Stopped);
-              ELSE
-                IF ResumeThread(act.handle) = -1 THEN Choke(ThisLine()) END;
-                retry := TRUE;
-                SetState(act, ActState.Started);
-              END;
+            IF GetContext(act.handle, act.context) = 0 THEN Choke(ThisLine()) END;
+            act.stackPointer := StackPointerFromContext(act.context);
+            (* Not while it is allocating, nor where Windows cannot give
+               its current registers (ContextIsCurrent): let it go on, and
+               try again. *)
+            IF act.heapState.inCritical # 0
+              OR ContextIsCurrent(act.context) = 0 THEN
+              IF ResumeThread(act.handle) = -1 THEN Choke(ThisLine()) END;
+              retry := TRUE;
+              SetState(act, ActState.Started);
             ELSE
-                Choke(ThisLine()) 
-  	      (* VVM Temporary Off 
-                IF ResumeThread(act.handle) = -1 THEN Choke(ThisLine()) END;
-                retry := TRUE;
-                SetState(act, ActState.Started);
-              *)
-  	    END;
+              INC(act.suspendCount);
+              <* ASSERT act.suspendCount = 1 *>
+              SetState(act, ActState.Stopped);
+            END;
           END;
         END;
         act := act.next;
@@ -909,7 +905,7 @@ PROCEDURE ResumeOthers () =
   VAR act: Activation := NIL;
       me: Activation := NIL;
   BEGIN
-    (* <* ASSERT suspend_cnt = 1 *> *)
+    <* ASSERT suspend_cnt = 1 *>
     DEC (suspend_cnt);
     IF suspend_cnt = 0 THEN
       RTHeapRep.worldStoppedBy := NIL;
