@@ -1639,7 +1639,12 @@ PROCEDURE SimpleLoad
       x.old_align := Target.Byte;
       x.base_align:= base_align;
       x.base_value_align := addr_align;
-      x.addr_align:= GCD (addr_align, o);
+      (* addr_align is where the loaded value points, if it is an address
+         (Load, Load_addr).  The offset o is where that value is stored in
+         v, which says nothing about it.  (#1717: an import link at an
+         offset of 4 MOD 8 made the address of the interface it points to,
+         and so of every variable in it, only 4-aligned.) *)
+      x.addr_align:= addr_align;
       x.base      := v;
       x.bits      := NIL;
       x.offset    := o;
@@ -1719,12 +1724,6 @@ a1 := x.addr_align;
 
       IF s = t_size AND x.addr_align MOD t_align = 0 THEN
         (* A full t_size'd and t_align'ed load. *)
-        LoadIndirectSimple (x, t, addr_align);
-
-      ELSIF s = t_size  AND x.addr_align MOD Target.Byte = 0
-            AND Target.Allow_packed_byte_aligned THEN
-        (* A full t_size'd and byte-aligned load, supported by the processor.
-           This is used by packed structures. *)
         LoadIndirectSimple (x, t, addr_align);
 
       ELSIF s > t_size THEN
@@ -2077,13 +2076,6 @@ PROCEDURE Store_indirect (t: Type; addedOffset: Offset;  s: Size) =
       IF s = t_size AND (x.addr_align MOD t_align) = 0 THEN
         (* A full t_size'd and t_align'ed store. *)
         IndirectStoreSimple (x, t, t);
-      ELSIF s = t_size
-            AND (x.addr_align MOD Target.Byte) = 0
-            AND Target.Allow_packed_byte_aligned THEN
-        (* A full t_size'd and byte-aligned store, supported by the processor.
-           This is used by structures containing packed components. *)
-        IndirectStoreSimple (x, t, t);
-
       ELSIF s > t_size THEN
         Err ("In Store_indirect, memory size exceeds stack size.");
         IndirectStoreSimple (x, t, t);

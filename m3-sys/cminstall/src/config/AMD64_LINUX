@@ -2,7 +2,6 @@ readonly TARGET = "AMD64_LINUX" % code generation target
 readonly GNU_PLATFORM = "amd64-linux" % "cpu-os" string for GNU
 
 SYSTEM_CC = "gcc -m64 -fPIC" % C compiler
-SYSTEM_CXXC = "g++ -m64 -fPIC" % C++ compiler
 
 % Sometimes stabs are incorrect for C.
 % But Dwarf interferes with m3gdb.
@@ -43,6 +42,9 @@ if defined("M3_USE_STACK_WALKER")
   SYSTEM_CXXXC = "g++ -g -m64 -fPIC"
 end
 
+% EXTENDED is IEEE binary128 (_Float128) here; binary64 elsewhere.
+EXTENDED_FORMAT = "binary128"
+
 include("AMD64.common")
 include("Linux.common")
 
@@ -52,7 +54,13 @@ if defined("M3_USE_STACK_WALKER")
   % RTStackC.c and M3C.m3-generated files use C++ EH (catch/_M3Exc/throw),
   % so SYSTEM_CC must invoke the C++ compiler with -x c++.
   SYSTEM_CC = "g++ -m64 -fPIC -x c++"
-  SYSTEM_LIBS{"UNWIND"} = [ "-lunwind-x86_64", "-lunwind" ]
+  % libunwind (nongnu) is linked for its unw_* API, the stack walker's
+  % (walker/RTStackC.c).  It also exports the base unwind ABI (_Unwind_*),
+  % as libgcc_s does, and whichever library comes first in the load order
+  % serves every exception: libgcc_s first, so that it is libgcc's, as in
+  % any other C++ program here.  With libunwind's, a raise caught one
+  % frame up took ten times as long (34 us against 3.3 us).
+  SYSTEM_LIBS{"UNWIND"} = [ "-lgcc_s", "-lunwind-x86_64", "-lunwind" ]
 end
 
 % PIE debugging requires gdb 7.1 or newer, even for C
@@ -64,5 +72,4 @@ readonly POSITION_INDEPENDENT_EXECUTABLE = "-no-pie"
 % __float128 is the same IEEE binary128 type on x86-64.
 if not equal(try_exec("@echo '_Float128 x;' | g++ -x c++ -fsyntax-only - >/dev/null 2>&1"), 0)
   SYSTEM_CC = SYSTEM_CC & " -D_Float128=__float128"
-  SYSTEM_CXXC = SYSTEM_CXXC & " -D_Float128=__float128"
 end

@@ -246,11 +246,17 @@ PROCEDURE SetLock (acquire: BOOLEAN;  var: CG.Var;  offset: INTEGER) =
 PROCEDURE CallFinallyHandler (info: CG.Var;
                               handler: CG.Proc;  h_level: INTEGER) =
   BEGIN
+    (* The handler's parameter is the activation of the exception that
+       entered the FINALLY code: none does here. *)
     IF (handler # NIL) THEN
       CG.Start_call_direct (handler, h_level, CG.Type.Void);
+      CG.Load_nil ();
+      CG.Pop_param (CG.Type.Addr);
       CG.Call_direct (handler, CG.Type.Void);
     ELSE
       CG.Start_call_indirect (CG.Type.Void, Target.DefaultCall);
+      CG.Load_nil ();
+      CG.Pop_param (CG.Type.Addr);
       CG.Load_addr (info, M3RT.EF2_frame, Target.Address.align);
       CG.Pop_static_link ();
       CG.Load_addr (info, M3RT.EF2_handler, Target.Address.align);
@@ -788,6 +794,42 @@ PROCEDURE CaptureResult (result: CG.Type): CG.Val =
       RETURN NIL;
     END;
   END CaptureResult;
+
+PROCEDURE DeclareCatchInfo (): CG.Var =
+  BEGIN
+    RETURN CG.Declare_local (M3ID.NoID, 2 * Target.Address.size,
+                             Target.Address.align, CG.Type.Struct, 0,
+                             in_memory := TRUE, up_level := FALSE,
+                             f := CG.Never);
+  END DeclareCatchInfo;
+
+PROCEDURE CatchActivation (handler: CG.Label;
+                           READONLY catches: ARRAY OF CG.TypeUID;
+                           info: CG.Var) =
+  BEGIN
+    CG.Landing_pad (handler, catches);
+    CG.Store_addr (info);
+    CG.Load_addr (info, 0, Target.Address.align);
+    CG.Load_indirect (CG.Type.Addr, M3RT.EA_arg, Target.Address.size,
+                      Target.Address.align);
+    CG.Store_addr (info, Target.Address.size);
+  END CatchActivation;
+
+PROCEDURE PassCaught (from, to: CG.Var) =
+  BEGIN
+    CG.Load_addr (from, 0, Target.Address.align);
+    CG.Store_addr (to);
+    CG.Load_addr (from, Target.Address.size, Target.Address.align);
+    CG.Store_addr (to, Target.Address.size);
+  END PassCaught;
+
+PROCEDURE LoadCaught (info: CG.Var) =
+  BEGIN
+    CG.Load_addr (info, 0, Target.Address.align);
+    CG.Load_addr (info, Target.Address.size, Target.Address.align);
+    CG.Store_indirect (CG.Type.Addr, M3RT.EA_arg, Target.Address.size);
+    CG.Load_addr (info, 0, Target.Address.align);
+  END LoadCaught;
 
 PROCEDURE NextHandler (VAR(*OUT*) handler: CG.Label;
                        VAR(*OUT*) handler_body: CG.Label;

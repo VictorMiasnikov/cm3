@@ -31,16 +31,20 @@ REVEAL
   END;
 
   Condition = BRANDED "Thread.Condition Pthread-1.0" OBJECT
-    mutex: pthread_mutex_t := NIL;
+    mutex: pthread_mutex_t := NIL;  (* set on first use, or joinCondMu for a
+                                       T's join Condition (see Fork) *)
     waiters: Activation := NIL;     (* LL = mutex *)
   END;
 
   T = BRANDED "Thread.T Pthread-1.6" OBJECT
-    act: Activation := NIL;         (* live untraced thread data *)
+    act: Activation := NIL;         (* LL = slotsMu; live untraced thread data,
+                                       NIL once the thread is unslotted (see
+                                       FreeActivation) *)
     closure: Closure := NIL;        (* our work and its result *)
     result: REFANY := NIL;          (* our work and its result *)
-    join: Condition;                (* wait here to join; NIL when done *)
-    joined: BOOLEAN := FALSE;       (* Is anyone waiting yet? *)
+    join: Condition;                (* LL = joinMu; wait here to join; NIL
+                                       when done *)
+    joined: BOOLEAN := FALSE;       (* LL = joinMu; Is anyone waiting yet? *)
   END;
 
 (* A theory, inferred from reading:
@@ -74,6 +78,7 @@ REVEAL
     slot: CARDINAL := 0;                (* LL = slotMu; index in slots *)
     floatState : FloatMode.ThreadState; (* per-thread floating point state *)
     heapState : RTHeapRep.ThreadState;  (* per-thread heap state *)
+    raising : RaisingSlot;              (* RTThread.MyRaising *)
   END;
 
 TYPE
@@ -252,6 +257,7 @@ PROCEDURE XWait (self: Activation; m: Mutex; c: Condition; alertable: BOOLEAN)
   RAISES {Alerted} =
   (* LL = m *)
   VAR next, prev, tail: Activation;
+      found: BOOLEAN;
   BEGIN
     IF perfOn THEN PerfChanged(State.waiting) END;
     IF c.mutex = NIL THEN InitMutex(c.mutex, c, CleanCondition) END;
@@ -283,23 +289,42 @@ PROCEDURE XWait (self: Activation; m: Mutex; c: Condition; alertable: BOOLEAN)
           <*ASSERT self.waitingOn = c.mutex*>
           WITH r = pthread_mutex_lock(c.mutex) DO <*ASSERT r=0*> END;
           (* When alerted, we have no choice but to search the condition's
-             waiters for this thread. *)
-          prev := c.waiters; (* prev # NIL. *)
-          next := prev.nextWaiter;
-          IF next = prev THEN (* Singleton list.  Make it empty. *)
-            c.waiters := NIL;
-          ELSE
-            WHILE next # self DO
-              prev := next; next := next.nextWaiter;
+             waiters for this thread.  It may not be there: Signal and
+             Broadcast take a thread off the queue under c.mutex but clear
+             its waitingOn only later, under its own mutex, which we hold. *)
+          found := FALSE;
+          prev := c.waiters;
+          IF prev # NIL THEN
+            LOOP
+              next := prev.nextWaiter;
+              IF next = self THEN found := TRUE; EXIT END;
+              prev := next;
+              IF prev = c.waiters THEN EXIT END;
             END;
-            prev.nextWaiter := self.nextWaiter;
-            IF c.waiters = self THEN
-               c.waiters := prev
+          END;
+          IF found THEN
+            IF prev = self THEN (* Singleton list.  Make it empty. *)
+              c.waiters := NIL;
+            ELSE
+              prev.nextWaiter := self.nextWaiter;
+              IF c.waiters = self THEN
+                c.waiters := prev
+              END;
             END;
           END;
           WITH r = pthread_mutex_unlock(c.mutex) DO <*ASSERT r=0*> END;
-          self.nextWaiter := NIL;
-          self.waitingOn := NIL;
+          IF found THEN
+            self.nextWaiter := NIL;
+            self.waitingOn := NIL;
+          ELSE
+            (* Both an Alert and a (Signal or Broadcast) have happened, and
+               the signaller has yet to clear waitingOn.  Let it, so that it
+               cannot clear them after this thread has waited again. *)
+            REPEAT
+              WITH r = pthread_cond_wait(self.cond, self.mutex) DO <*ASSERT r=0*> END;
+            UNTIL self.waitingOn = NIL;
+            <*ASSERT self.nextWaiter = NIL*>
+          END;
         ELSE (* Both an Alert and a (Signal or Broadcast) have happened. *)
           <*ASSERT self.nextWaiter = NIL*>
         END;
@@ -386,12 +411,19 @@ PROCEDURE Broadcast (c: Condition) =
   END Broadcast;
 
 PROCEDURE Alert (thread: T) =
-  VAR t := thread.act;
+  VAR t: Activation;
   BEGIN
-    WITH r = pthread_mutex_lock(t.mutex) DO <*ASSERT r=0*> END;
-    t.alerted := TRUE;
-    WITH r = pthread_cond_signal(t.cond) DO <*ASSERT r=0*> END;
-    WITH r = pthread_mutex_unlock(t.mutex) DO <*ASSERT r=0*> END;
+    (* slotsMu keeps the thread from finishing and freeing its Activation
+       while we use it; a finished thread has no Activation to alert. *)
+    WITH r = pthread_mutex_lock(slotsMu) DO <*ASSERT r=0*> END;
+    t := thread.act;
+    IF t # NIL THEN
+      WITH r = pthread_mutex_lock(t.mutex) DO <*ASSERT r=0*> END;
+      t.alerted := TRUE;
+      WITH r = pthread_cond_signal(t.cond) DO <*ASSERT r=0*> END;
+      WITH r = pthread_mutex_unlock(t.mutex) DO <*ASSERT r=0*> END;
+    END;
+    WITH r = pthread_mutex_unlock(slotsMu) DO <*ASSERT r=0*> END;
   END Alert;
 
 PROCEDURE XTestAlert (self: Activation): BOOLEAN =
@@ -514,6 +546,7 @@ PROCEDURE FreeSlot (self: T) =
         z := NIL;
       END;
       self.act.slot := 0;
+      self.act := NIL;  (* the T no longer reaches the Activation *)
     WITH r = pthread_mutex_unlock(slotsMu) DO <*ASSERT r=0*> END;
   END FreeSlot;
 
@@ -584,14 +617,25 @@ PROCEDURE DisposeStacks(act : Activation) =
     END
   END DisposeStacks;
   
-PROCEDURE CleanThread (r: REFANY) =
-  VAR t := NARROW(r, T);
+(* Ownership of a forked thread's Activation: it has one owner at a time,
+   and the collector is never one of them.
+   - Fork owns it until thread_create succeeds, and frees it if Fork fails.
+   - Then the thread owns it.  Other threads reach it only through
+     allThreads (LL = activeMu) and, while the thread is slotted, through
+     its T (LL = slotsMu).  FreeSlot sets the T's act to NIL, and ThreadBase
+     unlinks the Activation from allThreads under activeMu; after that
+     nothing else can reach it, and ThreadBase frees it.
+   So an Activation on allThreads is alive, and a T, which may outlive its
+   thread, never frees the Activation (as a cleanup on the T once did,
+   while the thread was still using it: issue #1736). *)
+
+PROCEDURE FreeActivation (act: Activation) =
   BEGIN
-    pthread_mutex_delete(t.act.mutex);
-    pthread_cond_delete(t.act.cond);
-    DisposeStacks(t.act);
-    DISPOSE(t.act);
-  END CleanThread;
+    pthread_mutex_delete(act.mutex);
+    pthread_cond_delete(act.cond);
+    DisposeStacks(act);
+    DISPOSE(act);
+  END FreeActivation;
 
 (* ThreadBase calls RunThread after finding (approximately) where
    its stack begins.  This dance ensures that all of ThreadMain's
@@ -627,8 +671,7 @@ PROCEDURE ThreadBase (param: ADDRESS): ADDRESS =
       me.prev.next := me.next;
       WITH r = pthread_detach_self(me.handle) DO <*ASSERT r=0*> END;
     WITH r = pthread_mutex_unlock(activeMu) DO <*ASSERT r=0*> END;
-    me.next := NIL;
-    me.prev := NIL;
+    FreeActivation(me);  (* unreachable now; see FreeActivation *)
     RETURN NIL;
   END ThreadBase;
 
@@ -666,6 +709,29 @@ PROCEDURE RunThread (me: Activation) =
 
 VAR joinMu: MUTEX;
 
+(* Every T's join Condition has the same mutex, joinCondMu: a static pthread
+   mutex, never freed, set when Fork creates the Condition.  So InitMutex is
+   never reached for a join Condition, no CleanCondition is registered for
+   one, and forking a thread costs the collector no cleanup.  (A Condition
+   has no pthread condition variable of its own: its waiters park on their
+   Activations' cond.)
+
+   Sharing one mutex is sound because a Condition's mutex is a leaf lock.
+   It protects only that Condition's waiters queue; XWait, Signal and
+   Broadcast hold it briefly, each while holding the calling thread's own
+   act.mutex, and lock nothing while they hold it.  The lock order for
+   joining is therefore
+
+     joinMu < act.mutex < joinCondMu
+
+   (XWait's alert path takes act.mutex then joinCondMu without joinMu), and
+   joinCondMu can be in no deadlock, whatever else (activeMu, slotsMu,
+   initMu, perfMu, heapMu) its caller holds.  As joinCondMu is held only
+   under the holder's act.mutex, AtForkPrepare, which locks every
+   act.mutex, also keeps it from being held across fork().  A thread waiting
+   on a join Condition has waitingOn = joinCondMu, which is used only as a
+   flag and in XWait's assertion against the Condition it waits on. *)
+
 PROCEDURE Fork (closure: Closure): T =
   VAR
     act := NEW(Activation,
@@ -683,16 +749,13 @@ PROCEDURE Fork (closure: Closure): T =
       IF act.mutex = NIL OR act.cond = NIL OR act.stacks = NIL THEN
         RTE.Raise(RTE.T.OutOfMemory);
       END;
-      t := NEW(T, act := act, closure := closure, join := NEW(Condition));
-      RTHeapRep.RegisterFinalCleanup(t, CleanThread);
+      t := NEW(T, act := act, closure := closure,
+               join := NEW(Condition, mutex := joinCondMu));
       act.slot := AssignSlot(t);
     FINALLY
       IF act.slot = 0 THEN
-        (* we failed, cleanup *)
-        pthread_mutex_delete(act.mutex);
-        pthread_cond_delete(act.cond);
-        DisposeStacks(act);
-        DISPOSE(act);
+        (* we failed, cleanup; t, if any, is unreachable *)
+        FreeActivation(act);
       END;
     END;
     (* determine the initial size of the stack for this thread *)
@@ -703,20 +766,29 @@ PROCEDURE Fork (closure: Closure): T =
     WITH r = thread_create(size * ADRSIZE(Word.T), ThreadBase, act, act.stacks.regbottom) DO
       IF r # 0 THEN DieI(ThisLine(), r) END;
     END;
-    (* regbottom cannot be asserted here as the thread can already exit *)
+    (* regbottom cannot be asserted here as the thread can already exit;
+       nor can act be used: the thread now owns it, and frees it on exit *)
     RETURN t;
   END Fork;
 
 PROCEDURE XJoin (self: Activation; t: T; alertable: BOOLEAN):
   REFANY RAISES {Alerted} =
+  (* t.joined is TRUE while a join waits and once one has returned t's
+     result.  An AlertJoin that raises Alerted has not joined t, and the
+     result stays in t.result, so t.joined goes back to FALSE and t can be
+     joined again.  That holds even if t finished as the alert came: XWait
+     then raises Alerted with t.join already NIL (the alert wins, as in
+     AlertWait), and the result must not be lost.  (Thread.lm3: AlertJoin
+     either returns the result, setting t.joined, or raises Alerted,
+     leaving t.joined UNCHANGED.) *)
   BEGIN
     LOCK joinMu DO
       IF t.joined THEN Die(ThisLine(), "attempt to join with thread twice") END;
+      t.joined := TRUE;
       TRY
-        t.joined := TRUE;
         WHILE t.join # NIL DO XWait(self, joinMu, t.join, alertable) END;
-      FINALLY
-        IF t.join # NIL THEN t.joined := FALSE END;
+      EXCEPT
+      | Alerted => t.joined := FALSE; RAISE Alerted;
       END;
     END;
     RETURN t.result;
@@ -1082,7 +1154,8 @@ PROCEDURE ProcessMe (me: Activation;  p: PROCEDURE (start, limit: ADDRESS)) =
         ProcessStopped(me.handle, q.stackbase, q.context, q.regbottom, q.bsp, p);
         q := q.next
       END
-    END
+    END;
+    ProcessRaising(me, p);
   END ProcessMe;
 
 PROCEDURE ProcessOther (act: Activation;  p: PROCEDURE (start, stop: ADDRESS)) =
@@ -1103,7 +1176,15 @@ PROCEDURE ProcessOther (act: Activation;  p: PROCEDURE (start, stop: ADDRESS)) =
         q := q.next;
       END;
     END;
+    ProcessRaising(act, p);
   END ProcessOther;
+
+PROCEDURE ProcessRaising (act: Activation;  p: PROCEDURE (start, stop: ADDRESS)) =
+  (* LL=activeMu.  act's raising slot may hold the only references to the
+     exception it is raising and to its argument (RTExStack.Raise). *)
+  BEGIN
+    p(ADR(act.raising), ADR(act.raising) + ADRSIZE(act.raising));
+  END ProcessRaising;
 
 (* Signal based suspend/resume *)
 
@@ -1744,6 +1825,12 @@ PROCEDURE SetCurrentHandlers (h: ADDRESS) =
     me.frame := h;
   END SetCurrentHandlers;
 
+PROCEDURE MyRaising (): UNTRACED REF RaisingSlot =
+  VAR me := GetActivation();
+  BEGIN
+    RETURN ADR(me.raising);
+  END MyRaising;
+
 (*RTHooks.PushEFrame*)
 PROCEDURE PushEFrame (frame: ADDRESS) =
   TYPE Frame = UNTRACED REF RECORD next: ADDRESS END;
@@ -1781,13 +1868,26 @@ VAR MSDEBUG := RTParams.IsPresent("debugmultistackgc");
   
 (* SchedulerPThread support *)
 
+PROCEDURE Handle (thread: T): pthread_t RAISES {SchedE} =
+  (* LL = slotsMu, which keeps the thread from finishing, and its handle
+     valid, while the caller uses the handle *)
+  BEGIN
+    IF thread.act = NIL THEN RAISE SchedE(Uerror.ESRCH) END;
+    RETURN thread.act.handle;
+  END Handle;
+
 PROCEDURE SetSchedParams(thread : T; policy : PolicyT; priority : PriorityT) RAISES {SchedE} =
   VAR  
     param : sched_param_t;
     ret : INTEGER;
   BEGIN
     param.sched_priority := priority;
-    ret := pthread_setschedparam(thread.act.handle, ORD(policy), param);
+    WITH r = pthread_mutex_lock(slotsMu) DO <*ASSERT r=0*> END;
+    TRY
+      ret := pthread_setschedparam(Handle(thread), ORD(policy), param);
+    FINALLY
+      WITH r = pthread_mutex_unlock(slotsMu) DO <*ASSERT r=0*> END;
+    END;
     IF ret # 0 THEN
       RAISE SchedE(ret);
     END;
@@ -1798,7 +1898,12 @@ PROCEDURE GetSchedParams(thread : T; VAR policy : PolicyT; VAR priority : Priori
    apolicy,ret : int;
    param : sched_param_t; 
   BEGIN
-    ret := pthread_getschedparam(thread.act.handle, apolicy, param);
+    WITH r = pthread_mutex_lock(slotsMu) DO <*ASSERT r=0*> END;
+    TRY
+      ret := pthread_getschedparam(Handle(thread), apolicy, param);
+    FINALLY
+      WITH r = pthread_mutex_unlock(slotsMu) DO <*ASSERT r=0*> END;
+    END;
     IF ret # 0 THEN
       RAISE SchedE(ret);
     END;  
@@ -1809,7 +1914,12 @@ PROCEDURE GetSchedParams(thread : T; VAR policy : PolicyT; VAR priority : Priori
 PROCEDURE SetSchedPriority(thread : T; priority : PriorityT) RAISES {SchedE} =
   VAR ret : INTEGER;
   BEGIN
-    ret := pthread_setschedprio(thread.act.handle, priority);  
+    WITH r = pthread_mutex_lock(slotsMu) DO <*ASSERT r=0*> END;
+    TRY
+      ret := pthread_setschedprio(Handle(thread), priority);
+    FINALLY
+      WITH r = pthread_mutex_unlock(slotsMu) DO <*ASSERT r=0*> END;
+    END;
     IF ret # 0 THEN
       RAISE SchedE(ret);
     END;  
@@ -1859,7 +1969,12 @@ PROCEDURE SetAffinity(thread : T; cpuSet : CpuSetT) RAISES {SchedE} =
       END;
     END;
     
-    ret := pthread_setaffinity_np(thread.act.handle, allocSize, cpus);
+    WITH r = pthread_mutex_lock(slotsMu) DO <*ASSERT r=0*> END;
+    TRY
+      ret := pthread_setaffinity_np(Handle(thread), allocSize, cpus);
+    FINALLY
+      WITH r = pthread_mutex_unlock(slotsMu) DO <*ASSERT r=0*> END;
+    END;
     IF ret # 0 THEN
       RAISE SchedE(ret);
     END;  
@@ -1877,7 +1992,12 @@ PROCEDURE GetAffinity(thread : T) : CpuSetT RAISES{SchedE} =
     cpus := alloc_cpuset(numCores, allocSize);
     zero_cpuset(allocSize, cpus);
  
-    ret := pthread_getaffinity_np(thread.act.handle, allocSize, cpus);
+    WITH r = pthread_mutex_lock(slotsMu) DO <*ASSERT r=0*> END;
+    TRY
+      ret := pthread_getaffinity_np(Handle(thread), allocSize, cpus);
+    FINALLY
+      WITH r = pthread_mutex_unlock(slotsMu) DO <*ASSERT r=0*> END;
+    END;
     IF ret # 0 THEN
       RAISE SchedE(ret);
     END;

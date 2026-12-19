@@ -94,7 +94,7 @@ jobs:
       continue-on-error: true
       run: |
         export PATH="${CM3_INSTALL_MSYS}/bin:${PATH}"
-        cm3 -DHTML
+        python3 ../../scripts/m3tests-shard.py
       working-directory: m3-sys/m3tests
 
     - name: Generate test report

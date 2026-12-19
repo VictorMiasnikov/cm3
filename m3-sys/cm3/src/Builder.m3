@@ -140,6 +140,7 @@ REVEAL
     parallelback  : INTEGER;            (* back-end parallelism *)
     
     delayBackend  := FALSE;             (* delay back-end? *)
+    cc_prepared   := FALSE;             (* PrepareCCompiler done? *)
   END;
 
 TYPE
@@ -148,6 +149,11 @@ TYPE
     n_args  : INTEGER;
     binding : QValue.Binding;
   END;
+
+PROCEDURE IsWindows (s: State): BOOLEAN =
+  BEGIN
+    RETURN s.target_oskind = M3Path.OSKind.Win32;
+  END IsWindows;
 
 PROCEDURE SetupNamingConventionsInternal (VAR s : State; mach : Quake.Machine) =
   VAR
@@ -259,6 +265,44 @@ PROCEDURE SetupNamingConventions (mach : Quake.Machine) =
     SetupNamingConventionsInternal (s, mach);
   END SetupNamingConventions;
 
+PROCEDURE SetupEHModel (mach : Quake.Machine) =
+  (* The one place the exception-handling model is decided.  ex_stack (C++
+     zero-cost EH) when the configuration asks for the stack walker and the
+     back end emits C++ EH, which only the C back end does; ex_frame
+     (setjmp/longjmp) when it doesn't ask.  Asking with any other back end
+     is an error: its code would be ex_frame while the front end compiled
+     for ex_stack.  The model goes to quake as M3_EH_MODEL, for m3core's
+     choice of runtime, and to Mx.EHModel, for the link files. *)
+  VAR
+    s := NEW (State);
+    walker: BOOLEAN;
+    value: QValue.Binding;
+    mode: Target.M3BackendMode_t;
+  BEGIN
+    s.machine := mach;
+    s.config_file := MxConfig.FindFile ();
+    walker := GetConfigBool (s, "M3_USE_STACK_WALKER", FALSE);
+    value := GetDefn (s, "M3_BACKEND_MODE");
+    IF value = NIL THEN value := GetDefn (s, "BACKEND_MODE"); END;
+    IF value = NIL THEN RETURN END;  (* CompileUnits reports it *)
+    mode := ConvertBackendModeStringToEnum (s, value);
+    IF walker AND NOT mode IN Target.BackendCSet THEN
+      ConfigErr (s, "M3_USE_STACK_WALKER",
+        "the stack walker (ex_stack, C++ exception handling) needs the C "
+        & "back end, but M3_BACKEND_MODE is " & Target.BackendModeStrings[mode]
+        & "; leave M3_USE_STACK_WALKER unset for this back end (ex_frame)");
+    END;
+    IF walker
+      THEN Mx.EHModel := Mx.EHModelStack;
+      ELSE Mx.EHModel := Mx.EHModelFrame;
+    END;
+    TRY
+      Quake.Define (mach, "M3_EH_MODEL", Mx.EHModel);
+    EXCEPT Quake.Error (msg) =>
+      ConfigErr (s, "M3_EH_MODEL", msg);
+    END;
+  END SetupEHModel;
+
 PROCEDURE CompileUnits (main     : TEXT;
                READONLY units    : M3Unit.Set;
                         sys_libs : Arg.List;
@@ -314,6 +358,15 @@ PROCEDURE CompileUnits (main     : TEXT;
 
     Target.Has_stack_walker := GetConfigBool(s, "M3_USE_STACK_WALKER",
                                              Target.Has_stack_walker);
+    WITH format = GetConfigItem (s, "EXTENDED_FORMAT", "") DO
+      IF NOT Text.Empty (format) AND NOT Target.SetExtended (format) THEN
+        Msg.FatalError (NIL, "EXTENDED_FORMAT must be \"binary64\" or \"binary128\", not ", format);
+      END;
+    END;
+    (* SetupEHModel decided the model from the same setting. *)
+    <*ASSERT (Mx.EHModel = NIL)
+          OR (Target.Has_stack_walker = Text.Equal (Mx.EHModel,
+                                                    Mx.EHModelStack)) *>
 
     s.info_name   := M3Path.Join (NIL, nm.base, info_kind);
     s.m3backend   := GetConfigProc (s, "m3_backend", 4);
@@ -1054,6 +1107,49 @@ PROCEDURE ForceAllPromisesInParallel(promises : QPromiseSeq.T;
     EVAL promises.init(); (* empty promises *)
   END ForceAllPromisesInParallel;
 
+(* In record mode the quake machine's try_exec only records its command,
+   to run later in parallel, and returns 0.  So a probe of the C compiler
+   that compile_c makes once, the first time it is called, would take every
+   check as passed if that first call came from a recorded back end, and
+   would run its own commands later, alongside the compiles that depend on
+   its answer.  The config procs that compile_c calls for this are
+   configure_c_compiler (which may set SYSTEM_CC) and check_c_semantics
+   (Unix.common: which of m3back_c_semantics SYSTEM_CC accepts).  Before the
+   first C compile is recorded, call them, in compile_c's order, with the
+   machine not recording, so that the probes run now; both do their work
+   once, and compile_c's own calls of them then do nothing.  A config that
+   lacks either proc is not affected.  Neither a serial back end nor a
+   parallel one that compiles no C comes here. *)
+PROCEDURE PrepareCCompiler (s: State) =
+  BEGIN
+    IF s.cc_prepared THEN RETURN; END;
+    s.cc_prepared := TRUE;
+    CallHook (s, "configure_c_compiler");
+    CallHook (s, "check_c_semantics");
+  END PrepareCCompiler;
+
+(* Call the config's procedure "name", without arguments or result, if it
+   defines one. *)
+PROCEDURE CallHook (s: State;  name: TEXT) =
+  VAR b := GetDefn (s, name);  sav: BOOLEAN;
+  BEGIN
+    IF b = NIL THEN RETURN; END;
+    TRY
+      sav := s.machine.exec_echo (Msg.level >= Msg.Level.Commands);
+      s.machine.start_call (b.value);
+      s.machine.call_proc (0, FALSE);
+      EVAL s.machine.exec_echo (sav);
+    EXCEPT
+    | Quake.Error (msg) =>
+        Msg.Out (msg, Wr.EOL);
+        Msg.FatalError (NIL, "procedure \"", name,
+                        "\" defined in \"" & s.config_file, "\" failed.");
+    | Thread.Alerted =>
+        Msg.FatalError (NIL, "interrupted while calling \"", name,
+                        "\" defined in \"" & s.config_file, "\"");
+    END;
+  END CallHook;
+
 PROCEDURE CompileEverything (s: State;  schedule: SourceList) =
   VAR u: M3Unit.T;
       backend : TEXT;
@@ -1507,8 +1603,11 @@ PROCEDURE Temps_Remove (VAR temps: Temps_t; s: State) =
       IF s.delayBackend THEN
         s.machine.promises.addhi(NEW(RemovePromise, nam := name));
       ELSE
-        Utils.Remove (name);
-      END;
+        (* Preserve longer for compile_c that defers to lib/link-time. *)
+        (* Utils.Remove (name); *)
+        (*s.machine.promises.addhi(NEW(RemovePromise, nam := name));*)
+        (* Msg.Explain ("defer rm " & name) *)
+     END;
     END;
   END Temps_Remove;
 
@@ -1670,6 +1769,7 @@ PROCEDURE PushOneM3 (s: State;  u: M3Unit.T): BOOLEAN =
     ELSE (* Front succeeded. *) 
       IF NOT s.compile_only THEN
         IF s.delayBackend THEN (* parallel/delayed version of back-end code *)
+          IF DoRunC THEN PrepareCCompiler (s) END;
           s.machine.record(TRUE);
         END;
         TRY
@@ -1806,6 +1906,13 @@ PROCEDURE M3isStale (s: State;  u: M3Unit.T): BOOLEAN =
       RETURN TRUE;
     END;
 
+    (* check the interfaces I export: their declarations are in my scope *)
+    IF ExportsChanged (s, u) THEN
+      ExplainF ("exported interface changed -> compiling ", u);
+      ETimer.Pop ();
+      RETURN TRUE;
+    END;
+
     (* finally, add my self to the set *)
     DebugF ("merging initial link info for ", u);
     IF NOT MergeUnit (s, u.link_info, optional := TRUE) THEN
@@ -1879,6 +1986,49 @@ PROCEDURE NewGenerics (s: State;  u: M3Unit.T): BOOLEAN =
     END;
     RETURN FALSE;
   END NewGenerics;
+
+PROCEDURE ExportsChanged (s: State;  u: M3Unit.T): BOOLEAN =
+  (* TRUE if the source of an interface that "u" exports, or of a generic
+     interface it instantiates, is newer than "u"'s object.  The
+     declarations of an exported interface are in "u"'s scope, so a new one
+     can change what "u" means: a procedure "u" defines privately becomes
+     the interface's implementation, and a variable or constant "u"
+     declares becomes an error, as a clean build reports.  Merging "u"'s
+     link info finds neither: "u" recorded no stamp for a name its
+     interface did not declare when "u" was compiled.  (Issue #1560.)
+
+     The interface's source, not its object, is compared: an interface is
+     also recompiled when its list of exporters turns out wrong ("new
+     exporters"), with no change to its declarations.  As in
+     "ObjectIsStale", files of the same second are taken to be in order. *)
+  VAR
+    uu       := u.link_info;
+    obj_time := Utils.LocalModTime (u.object);
+    intf     : M3Unit.T;
+  BEGIN
+    IF (uu.interface) THEN RETURN FALSE END;
+    WITH z = uu.exported_units DO
+      FOR i := z.start TO z.start + z.cnt - 1 DO
+        intf := M3Unit.Get (s.units, uu.info[i], UK.I3);
+        IF (intf # NIL) AND (NOT intf.imported) THEN
+          IF (obj_time < Utils.ModificationTime (UnitPath (intf))) THEN
+            RETURN TRUE;
+          END;
+          IF (intf.link_info # NIL) THEN
+            WITH ii = intf.link_info, g = ii.imported_generics DO
+              FOR j := g.start TO g.start + g.cnt - 1 DO
+                IF (obj_time < FindGeneric (s, M3ID.ToText (ii.info[j]),
+                                            interface := TRUE)) THEN
+                  RETURN TRUE;
+                END;
+              END;
+            END;
+          END;
+        END;
+      END;
+    END;
+    RETURN FALSE;
+  END ExportsChanged;
 
 PROCEDURE FindGeneric (s: State;  name: TEXT;  interface: BOOLEAN): INTEGER =
   CONST Map = ARRAY BOOLEAN OF UK { UK.MG, UK.IG };
@@ -2574,7 +2724,7 @@ PROCEDURE GenerateCMain (s: State;  Main_O: TEXT) =
     MxGen.GenerateMain (s.link_base, wr, NIL, Msg.level >= Msg.Level.Debug,
                         (* Use of target_oskind needs work:
                            NT386GNU can generate Windowed apps. *)
-                        s.gui AND (s.target_oskind = M3Path.OSKind.Win32),
+                        s.gui AND IsWindows (s),
                         s.lazy_init);
     Utils.CloseWriter (wr, init_code);
     ETimer.Pop ();
@@ -2694,7 +2844,7 @@ PROCEDURE GenCGMain (s: State;  object: TEXT) =
     END;
     IF cg # NIL THEN
       MxGen.GenerateMain (s.link_base, NIL, cg, Msg.level >= Msg.Level.Debug,
-                          s.gui AND (s.target_oskind = M3Path.OSKind.Win32),
+                          s.gui AND IsWindows (s),
                           s.lazy_init);
       M3Backend.Close(cg);
     ELSE
@@ -2945,7 +3095,7 @@ PROCEDURE WriteProgramDesc (s: State;  desc_file, main_o: TEXT) =
   PROCEDURE Emit (wr: Wr.T) RAISES {Wr.Failure, Thread.Alerted} =
     BEGIN
       (* Use of target_oskind needs work. *)
-      IF (s.target_oskind = M3Path.OSKind.Win32) THEN
+      IF IsWindows (s) THEN
         Wr.PutText (wr, "-out:");
         Wr.PutText (wr, s.result_name);
         Wr.PutText (wr, ".exe");
@@ -3029,7 +3179,7 @@ PROCEDURE BuildBootProgram (s: State) =
       MxGen.GenerateMain (s.link_base, wr, NIL, Msg.level >=Msg.Level.Debug,
                           (* Use of target_oskind needs work:
                              NT386GNU can generate Windowed apps. *)
-                          s.gui AND (s.target_oskind = M3Path.OSKind.Win32),
+                          s.gui AND IsWindows (s),
                           s.lazy_init);
     END EmitMain;
 
@@ -3146,7 +3296,7 @@ PROCEDURE BuildLibrary (s: State;  shared: BOOLEAN) =
     Msg.Debug ("building the library...", Wr.EOL);
     Utils.Remove (lib_file);
 
-    IF (s.target_oskind = M3Path.OSKind.Win32) THEN
+    IF IsWindows (s) THEN
       GenLibDef (name.base);
     END;
 

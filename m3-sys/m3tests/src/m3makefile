@@ -439,6 +439,13 @@ end
 
 cm3opts = ""
 runopts = ""
+% cm3 -DHTML -DM3TESTS_OPT=-O2 compiles every test with that option, as
+% CI's optimised job does (#1659): the C compiler then optimises the
+% generated code, which is where M3C's C has to be right (p322, p377).
+if defined ("M3TESTS_OPT")
+  cm3opts = cm3opts & M3TESTS_OPT & " "
+  write ("m3tests: every test is compiled with ", M3TESTS_OPT, CR)
+end
 if IsBackendLlvm()
 % turn off llvm debug mode if required 
 %  cm3opts = cm3opts & "-g0 "
@@ -611,6 +618,7 @@ p_test ("p3", "p329", "Word.Extract and Word.Insert of the full word width")
 p_test ("p3", "p409", "the result of a shift used directly as the operand of a conversion")
 p_test ("p3", "p410", "an empty enumeration")
 p_test ("p3", "p411", "records passed to and returned from C by value through EXTERNAL procedures")
+p_test ("p3", "p431", "a record of C types has the size, alignment and field offsets of the C struct")
 p_test ("p3", "p413", "RETURN, EXIT and RAISE from inside LOCK, TRY FINALLY and TRY EXCEPT")
 p_test ("p3", "p414", "warnings for Word and Long Extract and Insert past the end of the word")
 p_test ("p3", "p330", "NARROW (x, NULL) checks that x is NIL")
@@ -668,7 +676,28 @@ p_test ("p3", "p383", "an open constructor of fixed arrays passed to a formal wi
 p_test ("p3", "p361", "open array constants and constructors laid out with no dope")
 p_test ("p3", "p416", "NEW of an open array of sub-byte elements gives each its default")
 p_test ("p3", "p425", "ex_frame: a variable changed in a TRY keeps its new value in the handler, optimized (#1638)")
+p_test ("p3", "p432", "a fixed array and a wide set passed by VALUE to C through EXTERNAL procedures go by address")
+p_test ("p3", "p430", "EXTERNAL procedures and procedure types that #1655's errors leave alone")
+p_test ("p3", "p433", "a warning where an EXTERNAL procedure that passes or returns a record by value is used as a procedure value")
+p_test ("p3", "p434", "records of every small size returned from C, and records, arrays and sets passed to it, with __cdecl and __stdcall")
+p_test ("p3", "p435", "a LONGREAL literal whose low bytes are a REAL literal's gets its own slot")
+p_test ("p3", "p436", "fields of no size: no C member, and the later fields at their offsets")
+p_test ("p3", "p445", "stores into LONGREAL variables of library interfaces whose import links are only 4-aligned (#1717)")
+p_test ("p3", "p437", "a local of no size bound by WITH (#1677)")
+p_test ("p3", "p438", "calls through procedure values to nested and top-level procedures, each argument evaluated once")
+p_test ("p3", "p444", "LOOPHOLE of a LONGINT constant to LONGREAL: the 64-bit immediate stored to memory whole (#1716)")
+p_test ("p3", "p448", "Compiler.ThisException in FINALLY code: the exception that entered it, or NIL")
+p_test ("p3", "p449", "Compiler.ThisException in FINALLY code that can itself EXIT or RETURN: the exception that entered it, or NIL")
+p_test ("p3", "p450", "Compiler.ThisException in an ELSE clause that EXIT and RETURN reach: the exception that entered it, or NIL")
+p_test ("p3", "p439", "AtomicRefany's Load, Swap and CompareSwap give the reference they read the read barrier")
+p_test ("p3", "p428", "records with padding passed to and returned from C by value through EXTERNAL procedures")
 p_test ("p3", "p418", "the Atomic interfaces: every operation, order and instance, and threads counting at once")
+p_test ("p3", "p440", "the Atomic interfaces' memory orders: litmus tests of message passing, store buffering and load buffering")
+p_test ("p3", "p442", "Thread.Condition: Signal, Broadcast, Wait and AlertWait with alerts; no signal lost, every alert accounted for")
+p_test ("p3", "p443", "CompareSwap's write-back dirties a heap object that holds expected, so a generational collection finds the reference")
+p_test ("p3", "p446", "Thread.AlertJoin raising Alerted as the thread ends: joining again returns the result")
+p_test ("p3", "p447", "an exception's argument stays reachable through FINALLY clauses that collect, raise and handle (#1745)")
+p_test ("p3", "p429", "RTStack/libunwind")
 p_test ("p3", "p379", "array constructors of elements a byte or more wide that are addressed by bit")
 p_test ("p3", "p345", "a program compiled for coverage (-Z)")
 p_test ("p3", "p423", "RAISES clauses are checked at run time on every target")
@@ -1036,6 +1065,8 @@ e_test ("e0", "e043", "BITS FOR a type that is or contains a traced reference")
 e_test ("e0", "e042", "-OverflowChk: integer overflow in a constant expression is an error")
 e_test ("e0", "e041", "Illegal mutually recursive revealed opaque types in separate units")
 e_test ("e0", "e047", "0.0 and -0.0 as defaults make different types")
+e_test ("e0", "e049", "a procedure type or procedure with a calling-convention pragma that passes or returns a record by value")
+e_test ("e0", "e050", "an EXTERNAL procedure with a procedure parameter or result that passes or returns a record by value")
 e_test ("e0", "e040", "Bad SUBARRAY actuals")
 e_test ("e0", "e045", "an array with padded rows of sub-byte elements used as an open array of them")
 e_test ("e0", "e035", "illegal recursive declaration")

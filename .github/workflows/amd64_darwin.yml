@@ -113,10 +113,15 @@ jobs:
         scripts/concierge.py full-upgrade --backend "${{ matrix.backend }}" all -m3gdb
         cm3 -version
 
+    # m3linker rejects a link that mixes ex_frame and ex_stack units (#1681).
+    - name: Check that a link mixing exception-handling models is rejected
+      run: |
+        python3 scripts/ci/eh-model-mix.py
+
     - name: Run compiler validation suite
       continue-on-error: true
       run: |
-        cm3 -DHTML
+        python3 ../../scripts/m3tests-shard.py
       working-directory: m3-sys/m3tests
 
     - name: Generate test report
