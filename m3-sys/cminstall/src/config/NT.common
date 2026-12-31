@@ -274,7 +274,7 @@ SYSTEM_LIBS =
         "kernel32.lib",
     ],
 
-    "FLEX-BISON" : [LibIn("fl")],
+    "FLEX-BISON" : ["fl.lib"],
 
     "ODBC" : ["odbc32.lib"],
     "OPENGL" : ["opengl32.lib", "glu32.lib"],
