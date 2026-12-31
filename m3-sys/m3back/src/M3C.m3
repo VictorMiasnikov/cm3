@@ -98,6 +98,7 @@ T = M3CG_DoNothing.T OBJECT
         RTHooks_ReportFault_id := M3ID.NoID;
         RTHooks_ReportFault_imported_or_declared := FALSE;
         RTStack_ThrowM3Exc_id := M3ID.NoID;
+        RT0_ModulePtr_id := M3ID.NoID;
         alloca_id := M3ID.NoID;
         setjmp_id := M3ID.NoID;
         jmpbuf_size_id := M3ID.NoID;
@@ -1308,6 +1309,7 @@ END;
 TYPE Record_t = Type_t OBJECT
     fields: RefSeq.T := NIL; (* Field_t *)
     c_align := 1; (* CAlign of its struct, once record_define has run *)
+    c_max_align := 1; (* and CMaxAlign *)
 OVERRIDES
     canBeForwardDeclared := type_canBeForwardDeclared_true;
     forwardDeclare := record_forwardDeclare;
@@ -1369,12 +1371,24 @@ VAR x := self;
     fields := record.fields;
     field_count := fields.size();
     bit_size := record.bit_size;
-    int_type, i, bit_pad, bit_offset := 0;
+    bit_offset := 0;  (* the end of the members so far: a whole byte *)
+    bits_end := 0;    (* the end of the bit fields so far, which have none *)
     field: Field_t := NIL;
     name := "";
-    natural := TRUE;  (* no bit field yet: C lays out what precedes *)
-    align, max_align := 1;
+    align, max_align, struct_align := 1;
+    as_bytes := FALSE;
     checks := "";  (* where padding is left to C, C checks the offsets *)
+
+  PROCEDURE Bytes(end: INTEGER) =
+  (* a member of the bytes from bit_offset to end, rounded up *)
+  VAR n := (end - bit_offset + 7) DIV 8;
+  BEGIN
+    IF n > 0 THEN
+        print(x, "UINT8 " & GenerateNameLocalText(x) & "[" & IntToDec(n) & "];\n");
+        INC(bit_offset, n * 8);
+    END;
+  END Bytes;
+
 BEGIN
     IF debug THEN
       comment (self, "record_define " & Type_Fmt (record));
@@ -1400,123 +1414,61 @@ BEGIN
            fields by their offsets, never by name. *)
         IF field.bit_size > 0 THEN
             name := NameT(field.name);
-            IF field.bit_offset < bit_offset THEN
-                Err(x, "fields not in offset order bit_offset:" & IntToDec(bit_offset) & " field.bit_offset:" &
+            IF field.bit_offset < MAX(bit_offset, bits_end) THEN
+                Err(x, "fields not in offset order bit_offset:" & IntToDec(MAX(bit_offset, bits_end)) & " field.bit_offset:" &
                     IntToDec(field.bit_offset) & " name:" & name);
             END;
-            bit_pad := field.bit_offset - bit_offset;
-            (* Padding that C inserts anyway, before a field at the next offset
-               its alignment allows, is not written: as a member it would be
-               data, which changes how the ABI passes the struct (SysV x86-64
-               classes {double; float; char[4]} INTEGER in its second
-               eightbyte, where {double; float} is SSE).  Not after a bit
-               field, whose packing C chooses. *)
-            IF natural AND (field.bit_size MOD 8) = 0 AND (bit_offset MOD 8) = 0 THEN
+            IF field.bit_offset MOD 8 # 0 OR field.bit_size MOD 8 # 0 THEN
+                (* A bit field.  C does not say where it puts one: a UINT16 of
+                   10 bits after one of 12 starts at the next UINT16, and what
+                   follows is misplaced.  The struct has the bytes that the bit
+                   fields are in, before the next member or its end. *)
+                IF NOT field.type.isPacked() THEN
+                    Err(x, "bitfield is not packed?");
+                END;
+                bits_end := field.bit_offset + field.bit_size;
+            ELSE
+                Bytes(bits_end);
+                as_bytes := FieldIsBytes(field, bit_size);
+                (* Padding that C inserts anyway, before a field at the next
+                   offset its alignment allows, is not written: as a member it
+                   would be data, which changes how the ABI passes the struct
+                   (SysV x86-64 classes {double; float; char[4]} INTEGER in its
+                   second eightbyte, where {double; float} is SSE). *)
                 align := CAlign(field.type);
-                IF field.bit_offset DIV 8 = RoundUpBytes(bit_offset DIV 8, align) THEN
-                    IF bit_pad > 0 THEN
+                IF NOT as_bytes
+                   AND field.bit_offset DIV 8 = RoundUpBytes(bit_offset DIV 8, align) THEN
+                    IF field.bit_offset > bit_offset THEN
                         checks := checks & "typedef char " & record.base_text & "_"
                             & name & "_offset[M3_OFFSETOF(struct " & record.base_text
                             & "," & name & ")==" & IntToDec(field.bit_offset DIV 8)
                             & "?1:-1];";
                     END;
                     bit_offset := field.bit_offset;
-                    bit_pad := 0;
                 END;
-            END;
-            (* padding: array of bytes followed by bitfield *)
-            IF bit_pad > 0 THEN
-
-                (* Eat up bits, to the next byte boundary or up to the next field, whichever is earlier. *)
-                IF (bit_offset MOD 8) # 0 THEN
-                    i := MIN(bit_pad, 8 - (bit_pad MOD 8));
-                    print(x, "UINT8 " & GenerateNameLocalText(x) & ":" & IntToDec(i) & ";\n");
-                    INC(bit_offset, i);
-                    DEC(bit_pad, i);
-                END;
-
-                (* Eat up bytes to the field. *)
-                IF bit_pad >= 8 THEN
-                    i := bit_pad DIV 8;
-                    print(x, "UINT8 " & GenerateNameLocalText(x) & "[" & IntToDec(i) & "];\n");
-                    i := i * 8;
-                    INC(bit_offset, i);
-                    DEC(bit_pad, i);
-                END;
-
-                (* Eat up bits to the field. *)
-                Assert(self, bit_pad < 8, "bit_pad < 8");
-                IF bit_pad > 0 THEN
-                    i := bit_pad;
-                    print(x, "UINT8 " & GenerateNameLocalText(x) & ":" & IntToDec(i) & ";\n");
-                    INC(bit_offset, i);
-                    DEC(bit_pad, i);
-                END;
-            END;
-
-            (* Handle bitfields specially. *)
-            IF (field.bit_size MOD 8) # 0 THEN
-                IF NOT field.type.isPacked() THEN
-                    Err(x, "bitfield is not packed?");
-                END;
-                IF field.bit_size > 64 THEN
-                    Err(x, "bitfield larger than 64 bits");
-                ELSIF field.bit_size > 32 THEN
-                    int_type := 64;
-                ELSIF field.bit_size > 16 THEN
-                    int_type := 32;
-                ELSIF field.bit_size > 8 THEN
-                    int_type := 16;
+                Bytes(field.bit_offset);
+                IF as_bytes THEN
+                    print(x, "UINT8 " & name & "[" & IntToDec(field.bit_size DIV 8) & "];\n");
                 ELSE
-                    int_type := 8;
+                    print(x, field.type.text & " " & name & ";\n");
+                    max_align := MAX(max_align, align);
+                    struct_align := MAX(struct_align, CMaxAlign(field.type));
                 END;
-                print(x, BitsToUInt[int_type] & " " & name & ":" & IntToDec(field.bit_size) & ";\n");
-                natural := FALSE;
-            ELSIF field.bit_size > 0 AND CBitSize(field.type) # field.bit_size THEN
-                (* A field of a packed type whose C type is not the field's
-                   size: BITS 24 FOR CHAR is a UCHAR, there being no C integer
-                   of three bytes.  As that the struct would be smaller than
-                   the record.  The field is its bytes. *)
-                print(x, "UINT8 " & name & "[" & IntToDec(field.bit_size DIV 8) & "];\n");
-            ELSE
-                print(x, field.type.text & " " & name & ";\n");
-                max_align := MAX(max_align, CAlign(field.type));
+                INC(bit_offset, field.bit_size);
             END;
-            INC(bit_offset, field.bit_size);
         END;
     END;
+    Bytes(bits_end);
 
-    (* pad out end of record *)
-    IF bit_offset > bit_size THEN
+    IF bit_offset > RoundUpBytes(bit_size, 8) THEN
         Err(x, "record fields exceed record");
     END;
-    (* not the tail padding C inserts anyway, as above *)
-    IF natural AND (bit_offset MOD 8) = 0 AND (bit_size MOD 8) = 0
-       AND bit_offset > 0
-       AND bit_size DIV 8 = RoundUpBytes(bit_offset DIV 8, max_align) THEN
-        bit_offset := bit_size;
-    END;
-    IF natural THEN record.c_align := max_align END;
-    bit_pad := bit_size - bit_offset;
-    IF bit_pad > 0 THEN
-        i := bit_pad MOD 8;
-        IF i > 0 THEN
-            (*i := 8 - i;*)
-            print(x, "UINT8 " & GenerateNameLocalText(x) & ":" & IntToDec(i) & ";\n");
-            INC(bit_offset, i);
-            DEC(bit_pad, i);
-        END;
-        Assert (self, (bit_pad MOD 8) = 0, "(bit_pad MOD 8) = 0");
-        IF bit_pad > 0 THEN
-            i := bit_pad DIV 8;
-            print(x, "UINT8 " & GenerateNameLocalText(x) & "[" & IntToDec(i) & "];\n");
-            i := i * 8;
-            INC(bit_offset, i);
-            DEC(bit_pad, i);
-        END;
-    END;
-    IF bit_offset # bit_size THEN
-        Err(x, "failed to declare record to correct size");
+    record.c_align := max_align;
+    record.c_max_align := struct_align;
+    (* pad out end of record, but for the padding C inserts anyway, as above *)
+    IF NOT (bit_offset > 0 AND (bit_size MOD 8) = 0
+            AND bit_size DIV 8 = RoundUpBytes(bit_offset DIV 8, max_align)) THEN
+        Bytes(bit_size);
     END;
     print(x, "};");
     SizeCheck(x, record.base_text, bit_size);
@@ -1528,6 +1480,58 @@ BEGIN
     print(x, checks);
     endif(x);
 END record_define;
+
+(* Whether record_define declares a field of whole bytes as its bytes, and
+   not with its C type.
+
+   One reason is that the C type is not the field's size: BITS 24 FOR CHAR is
+   a UCHAR, there being no C integer of three bytes.  As that the struct would
+   be smaller than the record.
+
+   The other is that C may align the type more than Modula-3 aligns the field.
+   A packed field can be at any byte, and so can a record or an array that is
+   made of packed fields: BITS 32 FOR [0 .. 16_FFFFFFFF] at byte 2 as a UINT32
+   goes to byte 4, and moves the fields after it too.  At an offset that suits
+   its type it can still give the struct an alignment that the record's size
+   is not a multiple of.  C pads that struct, and the fields after one in
+   another record are then misplaced. *)
+PROCEDURE FieldIsBytes(field: Field_t; record_bit_size: INTEGER): BOOLEAN =
+VAR type := field.type;  bits: INTEGER;
+BEGIN
+    IF CBitSize(type) # field.bit_size THEN RETURN TRUE END;
+    IF NOT (type.isPacked() OR type.isRecord() OR type.isArray()) THEN
+        RETURN FALSE;
+    END;
+    bits := CMaxAlign(type) * 8;
+    RETURN field.bit_offset MOD bits # 0 OR record_bit_size MOD bits # 0;
+END FieldIsBytes;
+
+(* The alignment C gives a struct member of this type, or a larger one. *)
+PROCEDURE CMaxAlign(type: Type_t): INTEGER =
+VAR packed: Packed_t;
+BEGIN
+    IF type = NIL THEN RETURN 1 END;
+    IF type.isPacked() THEN
+        packed := type.toPacked();
+        IF packed.base_type # NIL AND NOT PackedIsOtherCInteger(packed) THEN
+            RETURN CMaxAlign(packed.base_type);
+        END;
+        RETURN CScalarMaxAlign(type.bit_size);
+    END;
+    TYPECASE type OF
+    | Record_t (r) => RETURN r.c_max_align;
+    | FixedArray_t (a) => RETURN CMaxAlign(a.element_type);
+    ELSE
+    END;
+    RETURN CScalarMaxAlign(type.bit_size);
+END CMaxAlign;
+
+PROCEDURE CScalarMaxAlign(bit_size: INTEGER): INTEGER =
+VAR align := 1;
+BEGIN
+    WHILE align < 16 AND align * 8 < bit_size DO align := align * 2 END;
+    RETURN align;
+END CScalarMaxAlign;
 
 (* The alignment C gives a struct member of this type, or a smaller one.
    record_define leaves out the padding C inserts anyway before a member
@@ -3449,6 +3453,7 @@ BEGIN
     self.RTException_ResumeRaise_id := M3ID.Add("RTException__ResumeRaise");
     self.RTHooks_AssertFailed_id := M3ID.Add("RTHooks__AssertFailed");
     self.RTStack_ThrowM3Exc_id := M3ID.Add("RTStack__ThrowM3Exc");
+    self.RT0_ModulePtr_id := M3ID.Add("RT0__ModulePtr");
     SuppressLineDirective(self, 1, "begin_unit");
     IF NUMBER(multipass.op_data[M3CG_Binary.Op.case_jump]^) > 0 THEN
         IF CaseDefaultAssertFalse THEN
@@ -3459,12 +3464,23 @@ BEGIN
         print(self, Prefix[i] & "\n");
     END;
     IF Target.Extended.size = 128 THEN
-      (* g++ < 13 and clang++ have no _Float128 in C++; __float128 is the
-         same IEEE binary128 type on x86-64, and libquadmath's own type. *)
+      (* EXTENDED is the C compiler's long double where that is binary128
+         (a 113-bit significand), with the C library's truncl, floorl and
+         ceill; otherwise _Float128, with libquadmath's truncq, floorq and
+         ceilq.  The choice is the C compiler's, not the target's name.
+         M3_EXTENDED_MATH(trunc) names the one or the other.  g++ < 13 and
+         clang++ have no _Float128 in C++; __float128 is the same IEEE
+         binary128 type on x86-64, and libquadmath's own type. *)
+      print(self, "#if defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 113\n" &
+                  "typedef long double EXTENDED;\n" &
+                  "#define M3_EXTENDED_MATH(f) f##l\n" &
+                  "#else\n");
       print(self, "#if defined(__cplusplus)\n" &
                   "#define _Float128 __float128\n" &
                   "#endif\n");
-      print(self, "typedef _Float128 EXTENDED;\n");
+      print(self, "typedef _Float128 EXTENDED;\n" &
+                  "#define M3_EXTENDED_MATH(f) f##q\n" &
+                  "#endif\n");
     ELSE
       print(self,"typedef double EXTENDED;\n");
     END;
@@ -4334,6 +4350,12 @@ PROCEDURE include_setjmp_h(self: T) =
  *
  * Avoid including setjmp.h unless needed, to speed up compilation.
  *
+ * On 64-bit MinGW, setjmp (env) is _setjmp (env, <this frame>), and longjmp
+ * then has Windows unwind the stack to that frame.  A bug in gcc's unwind
+ * data can make that crash.  Given 0 for the frame, longjmp just restores the
+ * registers and jumps, as on other targets; Modula-3 runs FINALLY clauses
+ * itself.
+ *
  * In future, replace exception handling with optimized C++.
  * _setjmp sort of does not work in Solaris. The headers
  * put it in std:: for C++.
@@ -4343,7 +4365,9 @@ BEGIN
   IF NOT self.done_include_setjmp_h THEN
     print(self,
         "#include <setjmp.h>\n" &
-        "#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW__)\n" &
+        "#if defined(__MINGW32__) && defined(__x86_64__)\n" &
+        "#define m3_setjmp(env) (_setjmp((env), 0))\n" & (* see above *)
+        "#elif defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW__)\n" &
         "#define m3_setjmp(env) (setjmp(env))\n" &
         "#elif defined(__sun) || defined(__DJGPP__)\n" &
         "#define m3_setjmp(env) (sigsetjmp((env), 0))\n" &
@@ -5179,31 +5203,31 @@ BEGIN
     IF Target.Extended.size = 128 THEN
       text[ConvertOp.Round] :=
         "#ifndef m3_round\n#define m3_round m3_round\n" &
-        "_Float128 truncq(_Float128);\n" &
+        "EXTENDED M3_EXTENDED_MATH(trunc)(EXTENDED);\n" &
         "static INT64 __stdcall m3_round(EXTENDED f) {\n" &
-        " EXTENDED t = truncq(f), d = f - t;\n" &
-        " int odd = t != 2 * truncq(t / 2);\n" &
+        " EXTENDED t = M3_EXTENDED_MATH(trunc)(f), d = f - t;\n" &
+        " int odd = t != 2 * M3_EXTENDED_MATH(trunc)(t / 2);\n" &
         " if (d > 0.5 || (d == 0.5 && odd)) t += 1;\n" &
         " else if (d < -0.5 || (d == -0.5 && odd)) t -= 1;\n" &
         " return (INT64)t; }\n" &
         "#endif";
       text[ConvertOp.Trunc] :=
         "#ifndef m3_trunc\n#define m3_trunc m3_trunc\n" &
-        "_Float128 truncq(_Float128);\n" &
+        "EXTENDED M3_EXTENDED_MATH(trunc)(EXTENDED);\n" &
         "static INT64 __stdcall m3_trunc(EXTENDED f) {\n" &
-        " return (INT64)truncq(f); }\n" &
+        " return (INT64)M3_EXTENDED_MATH(trunc)(f); }\n" &
         "#endif";
       text[ConvertOp.Floor] :=
         "#ifndef m3_floor\n#define m3_floor m3_floor\n" &
-        "_Float128 floorq(_Float128);\n" &
+        "EXTENDED M3_EXTENDED_MATH(floor)(EXTENDED);\n" &
         "static INT64 __stdcall m3_floor(EXTENDED f) {\n" &
-        " return (INT64)floorq(f); }\n" &
+        " return (INT64)M3_EXTENDED_MATH(floor)(f); }\n" &
         "#endif";
       text[ConvertOp.Ceiling] :=
         "#ifndef m3_ceil\n#define m3_ceil m3_ceil\n" &
-        "_Float128 ceilq(_Float128);\n" &
+        "EXTENDED M3_EXTENDED_MATH(ceil)(EXTENDED);\n" &
         "static INT64 __stdcall m3_ceil(EXTENDED f) {\n" &
-        " return (INT64)ceilq(f); }\n" &
+        " return (INT64)M3_EXTENDED_MATH(ceil)(f); }\n" &
         "#endif";
     ELSE
       text[ConvertOp.Round] :=
@@ -5620,7 +5644,9 @@ END AllocateTemps_check_index;
 
 PROCEDURE AllocateTemps_load_ordered(self: AllocateTemps_t; <*UNUSED*>mtype: MType; ztype: ZType; <*UNUSED*>order: MemoryOrder) =
 BEGIN
-    AllocateTemps_common(self, ztype);
+    IF NOT OnlyTested(self.self) THEN
+        AllocateTemps_common(self, ztype);
+    END;
 END AllocateTemps_load_ordered;
 
 PROCEDURE AllocateTemps_exchange(self: AllocateTemps_t; <*UNUSED*>mtype: MType; ztype: ZType; <*UNUSED*>order: MemoryOrder) =
@@ -6697,7 +6723,9 @@ VAR suffix := '\000';
 BEGIN
 (* 1.2e3 => 1.2e3F float/REAL
    1.2d3 => 1.2e3  double/LONGREAL
-   1.2x3 => 1.2e3Q _Float128/EXTENDED
+   1.2x3 => 1.2e3Q _Float128/EXTENDED, or long double/EXTENDED where
+            that is binary128: gcc and clang read the Q suffix there as
+            long double's or as a type of the same format
 *)
     FOR i := 0 TO len - 1 DO
         ch := modulaBuf[i];
@@ -6745,6 +6773,30 @@ END Segments_init_float;
 
 (*------------------------------------------------------------ PROCEDUREs ---*)
 
+PROCEDURE ReturnTypeText (self: T; cgtype: CGType; typeid: TypeUID; name: Name): TEXT =
+(* The C result type of a procedure.  A procedure whose result type is
+   RT0.ModulePtr returns ADDRESS.  Such a procedure may be called through
+   an RT0.Binder value: module binders (m3front's Module.EmitDecl and
+   BuildImportLink, RTLinkerX) and any procedure assigned to a Binder
+   (p247).  RTLinker calls binders that way, and call_indirect calls a
+   procedure value through a C type made from cgtypes alone,
+   ADDRESS (__cdecl* )(INTEGER), so a binder must be defined with that type:
+   calling a function through a pointer to a different function type is
+   undefined in C and C++, and clang's -fsanitize=function reports it.
+   The name "RT0__ModulePtr" is no such type: TypeText typedefs it to
+   ADDRESS in a unit that has not declared RT0.ModulePtr, but a unit that
+   has declared it, such as RTLinker.i3, makes it a pointer to the module
+   record, so a binder's C type depended on the unit that defined it.
+   TypeText is still called for its typedef, which later uses of the name
+   in this unit may need. *)
+VAR text := TypeText (self, cgtype, typeid, name);
+BEGIN
+    IF name = self.RT0_ModulePtr_id AND cgtype = CGType.Addr THEN
+        RETURN cgtypeToText[cgtype] & " ";
+    END;
+    RETURN text;
+END ReturnTypeText;
+
 PROCEDURE import_procedure(
     self: T; name: Name; parameter_count: INTEGER;
     return_type: CGType; callingConvention: CallingConvention;
@@ -6769,7 +6821,7 @@ BEGIN
     proc := NEW(Proc_t, name := name, parameter_count := parameter_count,
                 return_type := return_type, imported := TRUE,
                 external := external,
-                return_type_text := TypeText (self, return_type, return_typeid, return_typename),
+                return_type_text := ReturnTypeText (self, return_type, return_typeid, return_typename),
                 callingConvention := callingConvention).Init(self);
 
     IF name = self.RTHooks_ReportFault_id THEN
@@ -6826,7 +6878,7 @@ BEGIN
 
     proc := NEW(Proc_t, name := name, parameter_count := parameter_count,
                 return_type := return_type, level := level,
-                return_type_text := TypeText (self, return_type, return_typeid, return_typename),
+                return_type_text := ReturnTypeText (self, return_type, return_typeid, return_typename),
                 callingConvention := callingConvention, exported := exported,
                 parent := parent).Init(self);
 
@@ -6939,9 +6991,12 @@ BEGIN
     IF proc.forward_declared_frame_type THEN
         print(self, "struct " & frame_type & " {\n");
 
-        (* add field to ensure frame not empty *)
-        (* TODO only do this if necessary *)
-
+        (* add field to ensure frame not empty
+         * This also helps initialization with {0} be legal C++, if the
+         * the first member is enum, though C++11 {} is another solution,
+         * as well as casting to the first member type, or ZeroMemory.
+         * TODO only do this if necessary
+         *)
         print(self, "ADDRESS _unused;\n");
 
         (* uplevel locals in frame *)
@@ -7021,10 +7076,10 @@ BEGIN
         END;
     END;
 
-    (* declare frame of uplevels *)
+    (* declare and zero frame of uplevels *)
 
     IF proc.forward_declared_frame_type THEN
-        print(self, frame_type & " " & frame_name & ";\n");
+        print(self, frame_type & " " & frame_name & "={0};\n");
     END;
 
     (* init/capture uplevel parameters and static_link (including struct values) *)
@@ -9111,6 +9166,22 @@ BEGIN
     self.load(t, 0, type, type);
 END AtomicResult;
 
+PROCEDURE OnlyTested(self: T): BOOLEAN =
+(* The next two operations extract a field of the value that this one leaves
+   on the stack, and branch on it, as the collector's read barrier does with
+   an object's header.  The value is then evaluated once, in the statement
+   that comes next, and needs no temporary. *)
+TYPE Op = M3CG_Binary.Op;
+VAR ops := self.multipass.data;
+    next := self.op_index + 1;
+BEGIN
+    RETURN next < LAST(ops^)
+       AND ops[next] # NIL
+       AND ops[next].op = Op.extract_mn
+       AND ops[next + 1] # NIL
+       AND (ops[next + 1].op = Op.if_true OR ops[next + 1].op = Op.if_false);
+END OnlyTested;
+
 PROCEDURE store_ordered(self: T; ztype: ZType; mtype: MType; order: MemoryOrder) =
 (* Mem [s1.A].mtype := s0.ztype;
    pop (2) *)
@@ -9129,14 +9200,18 @@ END store_ordered;
 PROCEDURE load_ordered(self: T; mtype: MType; ztype: ZType; order: MemoryOrder) =
 (* s0.ztype := Mem [s0.A].mtype  *)
 VAR s0 := get(self, 0);
+    call := "m3_atomic_load(" & AtomicSizeAndType(mtype) & "," & s0.CText() & "," & OrderText[order] & ")";
 BEGIN
     IF debug THEN
       self.comment("load_ordered");
     END;
     <* ASSERT CG_Bytes[ztype] >= CG_Bytes[mtype] *>
     pop(self);
-    AtomicResult(self, ztype, "m3_atomic_load(" & AtomicSizeAndType(mtype) & ","
-                              & s0.CText() & "," & OrderText[order] & ")");
+    IF OnlyTested(self) THEN
+        push(self, ztype, CTextToExpr(call));
+    ELSE
+        AtomicResult(self, ztype, call);
+    END;
 END load_ordered;
 
 PROCEDURE exchange(self: T; mtype: MType; ztype: ZType; order: MemoryOrder) =

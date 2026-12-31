@@ -4,13 +4,9 @@
 
 UNSAFE MODULE RTExStack EXPORTS RTException;
 
-IMPORT RT0, RTOS, RTIO, RTStack, RTParams, RTThread;
-IMPORT RTProcedureSRC;
+IMPORT RT0, RTIO, RTStack, RTParams, RTThread;
 FROM RT0 IMPORT RaiseActivation;
-(*
-IMPORT Cstring;
-*)
-
+FROM RTExStack_PrintStack IMPORT PrintStack;
 
 VAR
   DEBUG := FALSE;
@@ -89,11 +85,6 @@ PROCEDURE ResumeRaise (VAR a: RaiseActivation) RAISES ANY =
 
 (*----------------------------------------------------------- diagnostics ---*)
 
-(*
-VAR NoName := ARRAY [0..15] OF CHAR {'s','t','a','t','i','c',' ',
-                                     'p','r','o','c','e','d','u','r','e'};
-*)
-
 PROCEDURE DumpStack () =
   BEGIN
     (* As under ex_frame, the stack dump is a diagnostic aid, off unless
@@ -101,63 +92,6 @@ PROCEDURE DumpStack () =
     IF NOT DEBUG AND NOT dump_enabled THEN RETURN END;
     PrintStack(0);
   END DumpStack;
-
-PROCEDURE PrintStack (uid : INTEGER) =
-  CONST CallInstructionSize = 8; (* was 4 - should be gotten from Target *)
-  VAR
-    here, f: RTStack.Frame;
-    name: RTProcedureSRC.Name;
-  BEGIN
-    IF NOT RTStack.Has_walker () THEN
-      (* Raising needs no stack walker (a raise is a C++ throw); only this
-         dump does, and this target has none. *)
-      RTIO.PutText ("(no stack dump: this target has no stack walker)\n");
-      RTIO.Flush ();
-      RETURN;
-    END;
-    RTOS.LockHeap (); (* disable thread switching... (you wish!) *)
-
-    RTIO.PutText ("------------------------- STACK DUMP ---------------------------\n");
-    RTIO.PutText ("----PC----      ----SP----      --------Procedure--------\n");
-
-    RTStack.CurrentFrame (here);
-    RTStack.PreviousFrame (here, f); (* skip self *)
-
-    WHILE (f.pc # NIL) DO
-
-      IF uid # 0 THEN
-      (* fixme - scan and print the dwarf eh scopes found by the unwinder
-        IF f.lsda # NIL THEN
-        END; *)
-      END;
-
-      (* print the procedure's frame *)
-      (* This is only approximate. The pc will be the one after the call that
-         results in the chain leading to crash (which prints this trace).
-         And call instructions can vary in size. *)
-      RTIO.PutAddr (f.pc - CallInstructionSize, 10);
-      RTIO.PutText ("  ");
-      RTIO.PutAddr (f.sp, 10);
-
-      name := RTStack.ProcName (f);
-      RTIO.PutText ("  [");
-      IF (name # NIL)
-        (* not sure why they were checking for "static procedure" probably
-           an artifact of an old architecture/os *)
-        (* AND Cstring.memcmp (name, ADR(NoName), NUMBER(NoName)) # 0 *) THEN
-        RTIO.PutString (name);
-      END;
-      RTIO.PutText ("]\n");
-
-      (* try the previous frame *)
-      RTStack.PreviousFrame (f, f);
-    END;
-
-    RTIO.PutText ("----------------------------------------------------------------\n");
-    RTIO.Flush ();
-
-    RTOS.UnlockHeap (); (* re-enable thread switching *)
-  END PrintStack;
 
 PROCEDURE PutExcept (tag: TEXT;  READONLY a: RaiseActivation) =
   BEGIN

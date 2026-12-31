@@ -789,17 +789,24 @@ PROCEDURE XPause(self: Activation; n: LONGREAL; alertable: BOOLEAN) RAISES {Aler
 
     IF perfOn THEN PerfChanged(State.pausing) END;
 
-    (* Loop to handle waiting more than 4 billion milliseconds. *)
+    (* Loop to handle waiting more than 4 billion milliseconds.
+
+       Windows waits in whole milliseconds.  Round up, so that at least
+       n seconds elapse (Thread.i3).  Rounded to the nearest, a pause of
+       less than half a millisecond was a wait of 0, which returns at
+       once: a thread that paused briefly between calls of VisitAllRefs
+       (p461) then held the heap lock almost all the time, and a thread
+       waiting for the lock to allocate could wait for minutes. *)
 
     WHILE (NOT alerted) AND (amount > 0.0D0) DO
       thisTime := MIN (Limit, amount);
       amount := amount - thisTime;
       IF alertable THEN
-        wait := WaitForSingleObject(self.alertEvent, ROUND(thisTime*1000.0D0));
+        wait := WaitForSingleObject(self.alertEvent, CEILING(thisTime*1000.0D0));
         <* ASSERT wait = WAIT_TIMEOUT OR wait = WAIT_OBJECT_0 *>
         alerted := (wait = WAIT_OBJECT_0);
       ELSE
-        Sleep(ROUND(thisTime*1000.0D0));
+        Sleep(CEILING(thisTime*1000.0D0));
       END;
     END;
     IF perfOn THEN PerfRunning() END;
@@ -1102,6 +1109,8 @@ PROCEDURE Init() =
     WinBase.InitializeCriticalSection(ADR(slotLock));
     WinBase.InitializeCriticalSection(ADR(initLock));
     WinBase.InitializeCriticalSection(ADR(joinLock));
+    WinBase.InitializeCriticalSection(ADR(heapWaitMutexLock));
+    WinBase.InitializeCriticalSection(ADR(heapWaitConditionLock));
 
     (* This CAN fail under low resources. *)
     threadIndex := TlsAlloc();
@@ -1129,8 +1138,15 @@ PROCEDURE Init() =
 
     joinMu := NEW(MUTEX);
 
-    HeapWaitMutex := NEW(MUTEX);
-    HeapWaitCondition := NEW(Condition);
+    (* HeapWaitMutex and HeapWaitCondition have static locks, as the join
+       Condition has, so that they are never initialised lazily.  WaitHeap
+       locks HeapWaitMutex with the heap lock held, and InitMutex and
+       InitCondition hold initLock while RegisterFinalCleanup takes the heap
+       lock: lazy initialisation there takes the two in the opposite order,
+       and deadlocks with any other thread initialising a mutex or a
+       condition.  They last as long as the process, so need no cleanup. *)
+    HeapWaitMutex := NEW(MUTEX, lock := ADR(heapWaitMutexLock));
+    HeapWaitCondition := NEW(Condition, lock := ADR(heapWaitConditionLock));
 
     GetStackBounds(me.stackStart, me.stackEnd);
     IF me.stackStart = NIL OR me.stackEnd = NIL THEN Choke(ThisLine()); END;

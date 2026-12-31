@@ -23,6 +23,10 @@ PROCEDURE NewFormal (formal: Value.T;  name: M3ID.T): T;
 PROCEDURE BindType (t: T;  type: Type.T;
                     indirect, readonly, open_array_ok, needs_init: BOOLEAN);
 
+PROCEDURE CheckInit (t: T;  VAR cs: Value.CheckState);
+(* Checks "t"'s initial value, once the declarations of "t"'s scope have been
+   checked.  Value.TypeCheck checks the rest of the declaration. *)
+
 PROCEDURE Split (t: T;  VAR type: Type.T;
                  VAR global, indirect, lhs: BOOLEAN);
 
@@ -45,6 +49,13 @@ PROCEDURE SetLValue  (t: T);
 PROCEDURE NoteUse (t: T);
 (* A use of "t" by name has been checked.  Notes a use within "t"'s own
    initializer, which needs "t"'s default value stored before it runs. *)
+
+PROCEDURE SetAlignment (t: T;  align: INTEGER);
+(* t, a WITH alias of a designator, has the designator's alignment, which can
+   be less than its type's. *)
+
+PROCEDURE Alignment (t: T): INTEGER;
+(* The alignment SetAlignment gave t, or 0. *)
 
 PROCEDURE SetRepType (t: T;  rep: Type.T);
 (* t, a WITH alias of a packed designator, is represented as the designator

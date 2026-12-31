@@ -37,7 +37,11 @@ PROCEDURE New (READONLY chars: ARRAY OF CHAR;  pre: Precision;
                                                       VAR f: Float): BOOLEAN;
 (* converts 'chars' to a floating point value with the specified
    precision.  Note: regardless of the precision, the exponent must
-   be started by the character 'e'. *)
+   be started by the character 'e'.  A value too large for the precision
+   becomes an infinity, and one too small becomes zero. *)
+
+PROCEDURE IsInfinite (READONLY f: Float): BOOLEAN;
+(* 'f' is an infinity, of either sign *)
 
 PROCEDURE Prec (READONLY f: Float): Precision;
 (* returns the precision of 'f' *)
@@ -55,7 +59,8 @@ PROCEDURE Divide (READONLY a, b: Float;  VAR f: Float): BOOLEAN;
 (* returns 'a / b' unless there's an overflow *)
 
 PROCEDURE Mod (READONLY a, b: Float;  VAR f: Float): BOOLEAN;
-(* returns 'a MOD b' unless there's an overflow *)
+(* returns 'a MOD b', a - b * FLOOR (a / b) with the floor a
+   floating-point number, unless b is zero *)
 
 PROCEDURE EQ (READONLY a, b: Float): BOOLEAN;
 (* returns 'a = b' *)

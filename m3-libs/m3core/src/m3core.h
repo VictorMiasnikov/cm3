@@ -12,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN 1
 #endif
 #define _NO_CRT_STDIO_INLINE 1 /* Do not accidentally export printf. */
+#undef _CRT_SECURE_NO_DEPRECATE
 #define _CRT_SECURE_NO_DEPRECATE 1
 #define _CRT_NONSTDC_NO_DEPRECATE 1
 #define _WINSOCK_DEPRECATED_NO_WARNINGS 1
@@ -68,6 +69,23 @@ typedef int BOOL;
 #else
 #define M3_NO_INLINE /* nothing */
 #endif
+
+#define GCC_ATTRIBUTE_NO_OPT
+#define CLANG_ATTRIBUTE_NO_OPT
+
+#if defined(__clang__)
+#undef CLANG_ATTRIBUTE_NO_OPT
+#define CLANG_ATTRIBUTE_NO_OPT __attribute__((optnone))
+
+#elif defined(__GNUC__)
+#undef GCC_ATTRIBUTE_NO_OPT
+#define GCC_ATTRIBUTE_NO_OPT __attribute__((optimize("O0")))
+
+#endif
+
+/* For example:
+ * M3_NO_INLINE INTEGER GCC_ATTRIBUTE_NO_OPT UnwindTest_NoOpt (ADDRESS a) CLANG_ATTRIBUTE_NO_OPT { return *(volatile unsigned char*)&a; }
+ */
 
 #ifdef __osf__
 /* To get struct tm.tm_gmtoff, tm_zone. Would be good to autoconf this? */
@@ -410,7 +428,15 @@ typedef ptrdiff_t ssize_t;
 #include <ucontext.h>
 #endif /* Apple */
 #endif /* OpenBSD, Cygwin, VMS */
+
+#ifdef __CYGWIN__
+#ifndef ZeroMemory
 #define ZeroMemory(a, b) (memset((a), 0, (b)))
+#endif
+#else
+#define ZeroMemory(a, b) (memset((a), 0, (b)))
+#endif
+
 // Posix says include <arpa/inet.h>, but FreeBSD 4 inet.h
 // requires netinet/in.h
 #include <netinet/in.h>
@@ -517,8 +543,37 @@ typedef INTEGER Word__T;
 #define WORD_T  WORD_T  /* Support concatenation with m3c output. */
 #define Word__T Word__T /* Support concatenation with m3c output. */
 
+/* The C type m3c gives Modula-3's UINT32 (Cstdint.uint32_t), so that C
+   declarations agree with m3c's: INTEGER where INTEGER is 32 bits, because
+   uint32_t is then Word.T, and otherwise UINT32. */
+#if __INITIAL_POINTER_SIZE != 64 && PTRDIFF_MAX == 0x7FFFFFFF
+typedef INTEGER m3_uint32_t;
+#else
+typedef UINT32 m3_uint32_t;
+#endif
+typedef char m3_uint32_t_is_32_bits[sizeof(m3_uint32_t) == 4 ? 1 : -1];
+
 /* LONGINT is always signed and exactly 64 bits. */
 typedef INT64 LONGINT;
+
+/* Frame prefixes must match RTStack.Frame. */
+
+/* For use with _Unwind_Backtrace.
+ * This walker uses pc, sp and lock, and
+ * cursor and lsda for its walk and the frame's position in it. */
+typedef struct {
+  WORD_T pc;
+  WORD_T sp;
+  INTEGER lock;
+  WORD_T exceptionRef;
+  INTEGER tTypeIndex;
+  WORD_T cursor;
+  WORD_T start_ip;
+  WORD_T end_ip;
+  WORD_T lsda;
+  WORD_T persFn;
+  WORD_T landingPad;
+} M3Unwind_Frame;
 
 /* see Utypes.i3; we assert that these are large enough, they don't have
 be exactly correctly sizes, and often are not */
@@ -555,13 +610,10 @@ typedef INTEGER m3_uid_t;
 #define Ctypes__const_void_star     Ctypes__const_void_star     /* inhibit m3c type */
 #define Ctypes__int                 Ctypes__int                 /* inhibit m3c type */
 #define Ctypes__int_star            Ctypes__int_star            /* inhibit m3c type */
-#define Ctypes__long                Ctypes__long                /* inhibit m3c type */
 #define Ctypes__size_t              Ctypes__size_t              /* inhibit m3c type */
 #define Ctypes__unsigned_char_star  Ctypes__unsigned_char_star  /* inhibit m3c type */
 #define Ctypes__unsigned            Ctypes__unsigned            /* inhibit m3c type */
 #define Ctypes__unsigned_int        Ctypes__unsigned_int        /* inhibit m3c type */
-#define Ctypes__unsigned_long       Ctypes__unsigned_long       /* inhibit m3c type */
-#define Ctypes__unsigned_long_int   Ctypes__unsigned_long_int   /* inhibit m3c type */
 #define Ctypes__void_star           Ctypes__void_star           /* inhibit m3c type */
 #define OSConfigPosix__const_char_star OSConfigPosix__const_char_star /* inhibit m3c type */
 #define ThreadPThread__pthread_t    ThreadPThread__pthread_t    /* inhibit m3c type */
@@ -589,12 +641,9 @@ typedef const int     Ctypes__const_int;
 typedef const void*   Ctypes__const_void_star;
 typedef int           Ctypes__int;
 typedef int*          Ctypes__int_star;
-typedef long          Ctypes__long;
 typedef unsigned char* Ctypes__unsigned_char_star;
-typedef unsigned      Ctypes__unsigned;
-typedef unsigned      Ctypes__unsigned_int;
-typedef unsigned long Ctypes__unsigned_long;
-typedef unsigned long Ctypes__unsigned_long_int;
+typedef m3_uint32_t   Ctypes__unsigned;
+typedef m3_uint32_t   Ctypes__unsigned_int;
 typedef void*         Ctypes__void_star;
 typedef m3_dev_t      Utypes__dev_t;
 typedef m3_gid_t      Utypes__gid_t;
@@ -606,7 +655,7 @@ typedef m3_pthread_t  ThreadPThread__pthread_t;
 typedef m3_off_t      Utypes__off_t;
 typedef size_t        Utypes__size_t;             // redundant
 typedef m3_uid_t      Utypes__uid_t;
-typedef UINT32        WinBaseTypes__const_UINT32;
+typedef m3_uint32_t   WinBaseTypes__const_UINT32;
 
 #define Csignal__Handler Csignal__Handler            /* inhibit m3c type */
 typedef void (__cdecl*   Csignal__Handler)(int s);
@@ -826,9 +875,9 @@ int Unix__creat(const char* path, m3_mode_t mode);
 int Unix__dup(int oldd);
 
 // TODO widen to INTEGER
-UINT32 Uin__ntohl(UINT32 x);
+m3_uint32_t Uin__ntohl(m3_uint32_t x);
 UINT16 Uin__ntohs(UINT16 x);
-UINT32 Uin__htonl(UINT32 x);
+m3_uint32_t Uin__htonl(m3_uint32_t x);
 UINT16 Uin__htons(UINT16 x);
 
 // TODO C should not use TEXT, i.e. for precise compacting GC.
@@ -1155,7 +1204,7 @@ int UnixC__pipe (int* files);
 #define RTStack__Frame RTStack__Frame /* inhibit m3c type */
 STRUCT_TYPEDEF(RTStack__Frame)
 
-#if 0
+#if 1
 
 #define RT0__Binder       RT0__Binder       /* inhibit m3c type */
 #define RT0__Fingerprint  RT0__Fingerprint  /* inhibit m3c type */
@@ -1174,11 +1223,25 @@ STRUCT_TYPEDEF(RT0__TypeLink)
 STRUCT_TYPEDEF(RT0__Proc)
 
 typedef unsigned char    RT0__Fingerprint[8]; // 64 bits, no alignment (but actually 2pointer aligned)
-typedef RT0__Module* (__cdecl*RT0__Binder)(INTEGER mode);
+
+// This is correct but there are type hash collisions:
+//   typedef RT0__Module* (__cdecl*RT0__Binder)(INTEGER mode);*/
+//
+// A binder's C type is ADDRESS (__cdecl*)(INTEGER mode): m3c defines every
+// procedure whose result type is RT0.ModulePtr as returning ADDRESS, the
+// type it calls a Binder value through (ReturnTypeText in M3C.m3).
+// RT0__Binder is not declared that way here because of type collision
+// hashes (#661). C code never calls through it, and the actual use and
+// pass casts, so what matters is only that it is the same in all function
+// declarations/definitions. This works:
+typedef void (__cdecl*M3PROC)(void); // from MxGen.m3
+typedef M3PROC RT0__Binder;
+
 typedef         void (__cdecl*RT0__TypeInitProc)(ADDRESS);
 typedef RT0__Module* RT0__ModulePtr;
 
 void RTLinker__PrintModule(RT0__Module* module);
+void RTLinker__AddUnit(RT0__Binder binder);
 
 struct RT0__Proc // one of these is generated for each top-level procedure
 {
@@ -1286,18 +1349,6 @@ typedef void* (__cdecl*ThreadPThread__start_routine_t)(void*);
 #define ThreadPThread__ProcessThreadStack ThreadPThread__ProcessThreadStack
 typedef void (__cdecl*ThreadPThread__ProcessThreadStack)(void* start, void* limit);
 
-#define RT0__Binder RT0__Binder /* inhibit m3c type */
-// The correct type for RT0__Binder is:
-// typedef RT0__Module* (__cdecl*RT0__Binder)(INTEGER mode);
-// but we cannot use that due to type collision hashes,
-// until/unless significant m3c changes.
-// This works:
-typedef void (__cdecl*M3PROC)(void); // from MxGen.m3
-typedef M3PROC RT0__Binder;
-// The actual use and pass casts and so getting the type correct here does
-// not really matter. What matters is that it is the same in all function
-// declarations/definitions.
-
 struct _BY_HANDLE_FILE_INFORMATION;
 struct _FILETIME;
 struct _OVERLAPPED;
@@ -1333,10 +1384,10 @@ typedef struct _OVERLAPPED*                     WinBase__POVERLAPPED;
 typedef int                                     WinBaseTypes__BOOL;
 typedef char*                                   WinBaseTypes__PSTR;
 typedef const char*                             WinBaseTypes__PCSTR;
-typedef unsigned long*                          WinBaseTypes__PUINT32; // even on 64bit Windows
-typedef unsigned long                           WinBaseTypes__UINT32;  // even on 64bit Windows
+typedef m3_uint32_t*                            WinBaseTypes__PUINT32;
+typedef m3_uint32_t                             WinBaseTypes__UINT32;
 typedef void*                                   WinNT__PSECURITY_DESCRIPTOR;
-typedef unsigned long                           WinNT__SECURITY_INFORMATION;
+typedef m3_uint32_t                             WinNT__SECURITY_INFORMATION;
 
 typedef union m3core_trace_t
 {

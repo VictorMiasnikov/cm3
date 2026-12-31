@@ -14,15 +14,13 @@
 UNSAFE MODULE RTCollector EXPORTS RTCollector, RTCollectorSRC,
                                   RTHeapRep, RTWeakRef, RTHooks;
 
-IMPORT RT0, RTHeapEvent, RTHeapMap, RTIO;
+IMPORT RT0, RTHeapEvent, RTHeapMap, RTIO, RTMapOp;
 IMPORT RTMisc, RTOS, RTParams, RTPerfTool, RTProcess, RTType;
 IMPORT Word, Thread, RTThread;
 IMPORT TextLiteral AS TextLit, RTLinker, Time;
+IMPORT AtomicBoolean, AtomicInteger;
 
 FROM RT0 IMPORT Typecode, TypeDefn;
-FROM RT0 IMPORT Forwarded, GetTypecode, Dirty, Gray, Weak, MarkA, MarkB,
-                SetForwarded, SetDirty, SetGray, SetWeak, SetMarkA,
-                SetMarkB;
 TYPE TK = RT0.TypeKind;
 
 (* The allocator/garbage collector for the traced heap is an adaptation of
@@ -339,7 +337,7 @@ PROCEDURE OpenArraySize (h: RefHeader; adef: RT0.ArrayTypeDefn): CARDINAL =
 PROCEDURE ReferentSize (h: RefHeader): CARDINAL =
   VAR
     res: INTEGER;
-    tc: Typecode := GetTypecode (h);
+    tc: Typecode := h.typecode;
     def: TypeDefn;
   BEGIN
     IF tc = Fill_1_type THEN RETURN 0; END;
@@ -412,8 +410,8 @@ PROCEDURE Move (<*UNUSED*> self: Mover;  cp: ADDRESS) =
 
     (* INLINE: hdr := HeaderOf(ref); *)
     hdr := LOOPHOLE(ref - ADRSIZE(Header), RefHeader);
-    IF GetTypecode (hdr) = RT0.TextLitTypecode THEN RETURN END;
-    IF Forwarded (hdr) THEN
+    IF hdr.typecode = RT0.TextLitTypecode THEN RETURN END;
+    IF hdr.forwarded THEN
       (* if already moved, just update the reference *)
       refref^ := LOOPHOLE(ref, UNTRACED REF RefReferent)^;
       RETURN;
@@ -430,7 +428,7 @@ PROCEDURE Move (<*UNUSED*> self: Mover;  cp: ADDRESS) =
 
     IF page.nb > 1 THEN
       (* if this is a large object, just promote the pages *)
-      WITH def = RTType.Get (GetTypecode (hdr)) DO
+      WITH def = RTType.Get(hdr.typecode) DO
         IF (def.gc_map = NIL) AND (def.kind # ORD(TK.Obj))
           THEN PromotePage(page, PromoteReason.LargePure);
           ELSE PromotePage(page, PromoteReason.LargeImpure);
@@ -441,7 +439,7 @@ PROCEDURE Move (<*UNUSED*> self: Mover;  cp: ADDRESS) =
 
     (* otherwise, move the object *)
     VAR
-      def      := RTType.Get (GetTypecode (hdr));
+      def      := RTType.Get(hdr.typecode);
       dataSize := ReferentSize(hdr);
       np       : RefReferent;
     BEGIN
@@ -454,8 +452,8 @@ PROCEDURE Move (<*UNUSED*> self: Mover;  cp: ADDRESS) =
         END;
         WITH nh = HeaderOf(np) DO
           RTMisc.Copy(hdr, nh, BYTESIZE(Header) + dataSize);
-          <*ASSERT NOT Gray (nh) *>
-          SetDirty (nh, TRUE);
+          <*ASSERT NOT nh.gray*>
+          nh.dirty := TRUE;
         END;
       ELSE
         np := AllocCopy(dataSize, def.dataAlignment, impureCopy);
@@ -466,15 +464,15 @@ PROCEDURE Move (<*UNUSED*> self: Mover;  cp: ADDRESS) =
         END;
         WITH nh = HeaderOf(np) DO
           RTMisc.Copy(hdr, nh, BYTESIZE(Header) + dataSize);
-          SetGray (nh, TRUE);
-          SetDirty (nh, FALSE);
+          nh.gray := TRUE;
+          nh.dirty := FALSE;
         END;
       END;
       IF def.kind = ORD (TK.Array) THEN
         (* open array: update the internal pointer *)
         LOOPHOLE(np, UNTRACED REF ADDRESS)^ := np + def.dataSize;
       END;
-      SetForwarded (hdr, TRUE);
+      hdr.forwarded := TRUE;
       LOOPHOLE(ref, UNTRACED REF RefReferent)^ := np;
       refref^ := np;
     END;
@@ -495,7 +493,7 @@ PROCEDURE Moved (ref: RefReferent): BOOLEAN =
 
     (* INLINE: hdr := HeaderOf(ref); *)
     hdr := LOOPHOLE(ref - ADRSIZE(Header), RefHeader);
-    IF GetTypecode (hdr) = RT0.TextLitTypecode THEN RETURN TRUE END;
+    IF hdr.typecode = RT0.TextLitTypecode THEN RETURN TRUE END;
 
     (* INLINE: p := ReferentToPage(ref); *)
     p := Word.RightShift (LOOPHOLE(ref, INTEGER), LogBytesPerPage);
@@ -508,7 +506,7 @@ PROCEDURE Moved (ref: RefReferent): BOOLEAN =
     IF page.desc.space # Space.Previous THEN RETURN TRUE END;
 
     (* check the forwarded bit *)
-    RETURN Forwarded (hdr);
+    RETURN hdr.forwarded;
   END Moved;
 
 (* When an allocated page is referenced by the stack, we have to move it to
@@ -601,11 +599,11 @@ PROCEDURE GrayBetween (h, he: RefHeader; r: PromoteReason) =
   BEGIN
     WHILE h < he DO
       <* ASSERT Word.And (LOOPHOLE (h, INTEGER), 3) = 0 *>
-      <* ASSERT NOT Forwarded (h) *>
+      <* ASSERT NOT h.forwarded *>
       IF h^ # FillHeader1 AND h^ # FillHeaderN THEN
-        IF r # PromoteReason.OldImpure OR Dirty (h) THEN
-          SetDirty (h, FALSE);
-          SetGray (h, TRUE);
+        IF r # PromoteReason.OldImpure OR h.dirty THEN
+          h.dirty := FALSE;
+          h.gray := TRUE;
         END;
       END;
       INC(h, ADRSIZE(Header) + ReferentSize(h));
@@ -638,6 +636,11 @@ PROCEDURE InsertFiller (start: RefHeader; n: INTEGER) =
 TYPE CollectorState = {Zero, One, Two, Three, Four, Five};
 
 VAR collectorState := CollectorState.Zero;
+
+VAR collecting := AtomicBoolean.T {FALSE};
+(* collectorState # CollectorState.Zero, for CheckLoadTracedBlock, which reads
+   it without the heap lock.  It is cleared with release, once every object is
+   clean, and read with acquire: a thread that finds it FALSE sees them so. *)
 
 VAR
   threshold := ARRAY [0 .. 1] OF REAL {FLOAT(InitialPages DIV 4), 1.0};
@@ -710,6 +713,18 @@ PROCEDURE CollectorOn () =
       <*ASSERT impureCopy.page.desc.gray*>
     END;
   END CollectorOn;
+
+PROCEDURE InCollector (): BOOLEAN =
+  (* The collector is on only while the thread running it holds the heap
+     lock, so with the heap locked, collectorOn means this thread is the
+     collector. *)
+  VAR on: BOOLEAN;
+  BEGIN
+    RTOS.LockHeap();
+    on := collectorOn;
+    RTOS.UnlockHeap();
+    RETURN on;
+  END InCollector;
 
 PROCEDURE CollectorOff () =
   (* LL >= RTOS.LockHeap *)
@@ -917,6 +932,7 @@ PROCEDURE CollectSomeInStateZero () =
     IF perfOn THEN PerfPromotedRoots(); END;
 
     collectorState := CollectorState.One;
+    AtomicBoolean.Store (collecting, TRUE, AtomicBoolean.Order.Relaxed);
     IF backgroundWaiting THEN signalBackground := TRUE; END;
 
     RTThread.ResumeOthers ();
@@ -1017,6 +1033,7 @@ PROCEDURE CollectSomeInStateFive () =
     END;
 
     collectorState := CollectorState.Zero;
+    AtomicBoolean.Store (collecting, FALSE, AtomicBoolean.Order.Release);
   END CollectSomeInStateFive;
 
 (* CopySome attempts to make progress toward cleaning the new space.  It
@@ -1101,20 +1118,37 @@ PROCEDURE CleanDesc (VAR d: Desc) =
     END;
   END CleanDesc;
 
+(* StoreHeader replaces the header of an object that other threads may be
+   using.  They read it without the heap lock: a thread that loads a reference
+   looks at the gray bit, and if it is clear goes on to use the object.  It
+   must then see the object as it was left by the thread that cleaned it, and
+   not the references to old space that were there before.  So the store is a
+   release, and the compiler loads the header for that test with acquire
+   (RunTyme.EmitCheckLoadTracedRef). *)
+
+PROCEDURE StoreHeader (h: RefHeader;  READONLY new: Header) =
+  BEGIN
+    AtomicInteger.Store (LOOPHOLE (h, UNTRACED REF AtomicInteger.T)^,
+                         LOOPHOLE (new, INTEGER), AtomicInteger.Order.Release);
+  END StoreHeader;
+
 PROCEDURE CleanBetween (h, he: RefHeader; clean: BOOLEAN) =
+  VAR new: Header;
   BEGIN
     WHILE h < he DO
       <* ASSERT Word.And (LOOPHOLE (h, INTEGER), 3) = 0 *>
-      <* ASSERT NOT Forwarded (h) *>
+      <* ASSERT NOT h.forwarded *>
       IF h^ # FillHeader1 AND h^ # FillHeaderN THEN
-        IF Gray (h) THEN
-          <*ASSERT NOT Dirty (h) *>
-          SetMarkA (h, FALSE);
-          SetMarkB (h, FALSE);
+        IF h.gray THEN
+          <*ASSERT NOT h.dirty*>
+          h.marka := FALSE;
+          h.markb := FALSE;
           RTHeapMap.WalkRef (h, mover);
-          SetGray (h, FALSE);
         END;
-        SetDirty (h, NOT clean);
+        new := h^;
+        new.gray := FALSE;
+        new.dirty := NOT clean;
+        StoreHeader (h, new);
       END;
       INC(h, ADRSIZE(Header) + ReferentSize(h));
     END;
@@ -1160,24 +1194,24 @@ PROCEDURE PreHandleWeakRefs () =
            already-scanned WRNNC objects have been promoted to the new
            space. *)
         WITH entry = weakTable[i] DO
-          IF entry.p # NIL AND NOT Moved(entry.r) THEN
+          IF entry.wp # NIL AND NOT Moved(entry.r) THEN
             (* we haven't seen this WRNNC object before *)
             VAR header := HeaderOf(LOOPHOLE(entry.r, ADDRESS));
             BEGIN
-              IF NOT MarkA (header) THEN
-                <* ASSERT NOT MarkB (header) *>
+              IF NOT header.marka THEN
+                <* ASSERT NOT header.markb *>
                 (* visit all old-space objects reachable from it; promote
                    all other old-space WRNNC objects reachable from it;
                    promote all old-space objects reachable from it that
                    have "marka" set.  mark all visited nodes with
                    "markb". *)
                 WeakWalk1(s, entry.r);
-                <* ASSERT NOT MarkA (header) *>
-                <* ASSERT MarkB (header) *>
+                <* ASSERT NOT header.marka *>
+                <* ASSERT header.markb *>
                 (* then change all "markb" to "marka" *)
                 WeakWalk2(s, entry.r);
-                <* ASSERT MarkA (header) *>
-                <* ASSERT NOT MarkB (header) *>
+                <* ASSERT header.marka *>
+                <* ASSERT NOT header.markb *>
               END;
             END;
           END;
@@ -1200,14 +1234,14 @@ PROCEDURE WeakWalk1 (s: Stacker; ref: RefReferent) =
       IF NOT Moved(ref) THEN
         VAR header := HeaderOf(ref);
         BEGIN
-          IF MarkA (header) THEN
-            <* ASSERT NOT MarkB (header) *>
+          IF header.marka THEN
+            <* ASSERT NOT header.markb *>
             Move(NIL, ADR(ref));
-          ELSIF NOT MarkB (header) THEN
-            IF Weak (header) AND ref # ref0 THEN
+          ELSIF NOT header.markb THEN
+            IF header.weak AND ref # ref0 THEN
               Move(NIL, ADR(ref));
             ELSE
-              SetMarkB (header, TRUE);
+              header.markb := TRUE;
               RTHeapMap.WalkRef (header, s);
             END;
           END;
@@ -1228,9 +1262,9 @@ PROCEDURE WeakWalk2 (s: Stacker;  ref: RefReferent) =
       IF NOT Moved(ref) THEN
         VAR header := HeaderOf(ref);
         BEGIN
-          IF MarkB (header) THEN
-            SetMarkB (header, FALSE);
-            SetMarkA (header, TRUE);
+          IF header.markb THEN
+            header.markb := FALSE;
+            header.marka := TRUE;
             RTHeapMap.WalkRef (header, s);
           END;
         END;
@@ -1263,7 +1297,7 @@ PROCEDURE PostHandleWeakRefs () =
             (* the weak ref is dead; there are no cleanups *)
             VAR header := HeaderOf(LOOPHOLE(entry.r, ADDRESS));
             BEGIN
-              SetWeak (header, FALSE);
+              header.weak := FALSE;
             END;
             (* move the entry from the weakLive0 list into the weakDead0 or
                weakFree0 list *)
@@ -1275,7 +1309,7 @@ PROCEDURE PostHandleWeakRefs () =
                 weakTable[previous].next := next;
               END;
               entry.t.a := -1;   (* keep ToRef from succeeding *)
-              IF entry.p # NIL THEN
+              IF entry.wp # NIL THEN
                 entry.next := weakDead0;
                 weakDead0 := i;
               ELSE
@@ -1314,8 +1348,7 @@ PROCEDURE PostHandleWeakRefs () =
             i := entry.next;
           ELSE
             (* call the cleanup procedure *)
-            LOOPHOLE(entry.p, PROCEDURE (p: REFANY))(
-              LOOPHOLE(entry.r, REFANY));
+            entry.fp(LOOPHOLE(entry.r, REFANY));
             (* take the entry off the weakFinal0 list and put it on the
                weakFree0 list; on to the next entry *)
             VAR next := entry.next;
@@ -1676,9 +1709,9 @@ PROCEDURE SanityCheck (<*UNUSED*> self: MonitorClosure) =
             BEGIN
               WHILE h < he DO
                 (* check the references in the object *)
-                <* ASSERT NOT Gray (h) *>
+                <* ASSERT NOT h.gray *>
                 IF d.clean THEN
-                  <*ASSERT NOT Dirty (h) *>
+                  <*ASSERT NOT h.dirty*>
                   RTHeapMap.WalkRef (h, cleanCheck);
                 ELSE
                   RTHeapMap.WalkRef (h, refCheck);
@@ -1723,7 +1756,7 @@ PROCEDURE RefSanityCheck (<*UNUSED*>v: RTHeapMap.Visitor;  cp  : ADDRESS) =
     IF ref # NIL THEN
       VAR
         h  := HeaderOf(ref);
-        tc := GetTypecode (h);
+        tc: Typecode := h.typecode;
       BEGIN
         (* the compiler generates Text.T that are not in the traced heap *)
         IF tc # RT0.TextLitTypecode THEN
@@ -1745,7 +1778,7 @@ PROCEDURE CleanOlderRefSanityCheck (<*UNUSED*> v: RTHeapMap.Visitor;
     IF ref # NIL THEN
       VAR
         h  := HeaderOf(ref);
-        tc := GetTypecode (h);
+        tc: Typecode := h.typecode;
       BEGIN
         (* the compiler generates Text.T that are not in the traced heap *)
         IF tc # RT0.TextLitTypecode THEN
@@ -1823,8 +1856,14 @@ PROCEDURE VisitAllRefs (v: RefVisitor) =
     h, he: RefHeader;
     size: INTEGER;
   BEGIN
+    (* Stop the others while holding the heap lock, as the collector does.
+       A thread holding it may be in the middle of changing the heap's pages
+       (GrowHeap replacing the page table, a block being split for
+       allocation), and while it holds it, it is not in its critical
+       section, so it can be stopped there. *)
+    Disable();
     TRY
-      Disable();
+      RTOS.LockHeap();
       RTThread.SuspendOthers();
       FOR p := p0 TO p1 - 1 DO
         IF desc[p - p0] = 0 THEN
@@ -1834,7 +1873,7 @@ PROCEDURE VisitAllRefs (v: RefVisitor) =
               he := page + BytesPerPage;
               WHILE h < he DO
                 size := ReferentSize(h);
-                tc := GetTypecode (h);
+                tc := h.typecode;
                 IF tc # Fill_1_type AND tc # Fill_N_type THEN
                   IF NOT v.visit(tc, LOOPHOLE(h + ADRSIZE(Header), REFANY),
                                  size) THEN
@@ -1849,6 +1888,7 @@ PROCEDURE VisitAllRefs (v: RefVisitor) =
       END;
     FINALLY
       RTThread.ResumeOthers();
+      RTOS.UnlockHeap();
       Enable();
     END;
   END VisitAllRefs;
@@ -2048,8 +2088,12 @@ TYPE
   WeakEntry = RECORD
                 t: WeakRefAB;    (* the weak ref, if well-formed *)
                 r: RefReferent;  (* the traced reference *)
-                p: ADDRESS;      (* a WeakRefCleanUpProc or a PROCEDURE(r:
-                                    REFANY) *)
+                wp: WeakRefCleanUpProc;
+                                 (* the cleanup of an entry made by FromRef
+                                    (weakLive0, weakDead0) *)
+                fp: PROCEDURE (r: REFANY);
+                                 (* the cleanup of an entry made by
+                                    RegisterFinalCleanup (weakFinal0) *)
                 next: INTEGER;   (* the next entry on the list *)
               END;
 
@@ -2059,6 +2103,9 @@ VAR startedWeakCleaner := FALSE;
 
 PROCEDURE WeakRefFromRef (r: REFANY; p: WeakRefCleanUpProc := NIL): WeakRef =
   VAR
+    cleanup: WeakRefCleanUpProc := p;
+      (* the language checks here, before anything changes, that "p" is
+         not a nested procedure *)
     start := FALSE;
     result: WeakRef;
   BEGIN
@@ -2066,18 +2113,18 @@ PROCEDURE WeakRefFromRef (r: REFANY; p: WeakRefCleanUpProc := NIL): WeakRef =
     TRY
       RTOS.LockHeap();
       (* create a WeakCleaner thread the first time through *)
-      IF p # NIL AND NOT startedWeakCleaner THEN
+      IF cleanup # NIL AND NOT startedWeakCleaner THEN
         start := TRUE;
         startedWeakCleaner := TRUE;
       END;
       (* if necessary, expand weakTable *)
       IF weakFree0 = -1 THEN ExpandWeakTable(); END;
-      IF p # NIL THEN
+      IF cleanup # NIL THEN
         (* mark the object as having a weak ref with non-nil cleanup *)
         VAR header := HeaderOf(LOOPHOLE(r, ADDRESS));
         BEGIN
-          <* ASSERT NOT Weak (header) *>
-          SetWeak (header, TRUE);
+          <* ASSERT NOT header^.weak *>
+          header^.weak := TRUE;
         END;
       END;
       (* allocate a new entry *)
@@ -2090,8 +2137,8 @@ PROCEDURE WeakRefFromRef (r: REFANY; p: WeakRefCleanUpProc := NIL): WeakRef =
           <* ASSERT t.b # 0 *>
           (* set up the entry *)
           weakTable[i] :=
-            WeakEntry{t := t, r := LOOPHOLE(r, RefReferent), p :=
-                      LOOPHOLE(p, ADDRESS), next := weakLive0};
+            WeakEntry{t := t, r := LOOPHOLE(r, RefReferent), wp := cleanup,
+                      fp := NIL, next := weakLive0};
           weakLive0 := i;
           result := LOOPHOLE(t, WeakRef);
         END;
@@ -2165,9 +2212,13 @@ PROCEDURE WeakRefToRef (READONLY t: WeakRef): REFANY =
    for a heap object. *)
 
 PROCEDURE RegisterFinalCleanup (r: REFANY; p: PROCEDURE (r: REFANY)) =
+  VAR
+    cleanup: PROCEDURE (r: REFANY) := p;
+      (* the language checks here, before anything changes, that "p" is
+         not a nested procedure *)
   BEGIN
     <* ASSERT r # NIL *>
-    <* ASSERT p # NIL *>
+    <* ASSERT cleanup # NIL *>
     TRY
       RTOS.LockHeap();
       (* if necessary, expand weakTable *)
@@ -2178,7 +2229,8 @@ PROCEDURE RegisterFinalCleanup (r: REFANY; p: PROCEDURE (r: REFANY)) =
         weakFree0 := weakTable[i].next;
         (* set up the entry, without a weak ref *)
         weakTable[i].r := LOOPHOLE(r, RefReferent);
-        weakTable[i].p := LOOPHOLE(p, ADDRESS);
+        weakTable[i].wp := NIL;
+        weakTable[i].fp := cleanup;
         weakTable[i].next := weakFinal0;
         weakFinal0 := i;
       END;
@@ -2225,9 +2277,8 @@ PROCEDURE WeakCleaner (<*UNUSED*> closure: Thread.Closure): REFANY =
       (* call the registered procedure.  note that collections are
          allowed; the copy is kept on the stack so the object won't be
          freed during the call. *)
-      IF copy.p # NIL THEN
-        LOOPHOLE(copy.p, WeakRefCleanUpProc)(
-            LOOPHOLE(WeakRefAB{a := i, b := copy.t.b}, WeakRef),
+      IF copy.wp # NIL THEN
+        copy.wp(LOOPHOLE(WeakRefAB{a := i, b := copy.t.b}, WeakRef),
             LOOPHOLE(ADR(copy.r), UNTRACED REF REFANY)^);
       END;
       copy.r := NIL;           (* to help conservative collector *)
@@ -2248,7 +2299,7 @@ PROCEDURE CheckLoadTracedRef (ref: REFANY) =
   BEGIN
     INC(checkLoadTracedRef);		 (* race, so only approximate *)
     WITH h = HeaderOf (LOOPHOLE(ref, RefReferent)), page = PageToRef(p) DO
-      <*ASSERT GetTypecode (h) # RT0.TextLitTypecode*>
+      <*ASSERT h.typecode # RT0.TextLitTypecode*>
       TRY
         RTOS.LockHeap();
         CollectorOn();
@@ -2271,23 +2322,93 @@ PROCEDURE CheckLoadTracedBlock (dst, map: ADDRESS;  n, stride: INTEGER) =
      The barrier follows the copy, as a reference's barrier follows its
      load: a flip between the two finds the copied references in a frame
      or object that the thread holds, and so blackens their targets.  For
-     the same reason a stale read of collectorState as Zero is harmless:
-     any flip after the copy has blackened them. *)
+     the same reason a stale read of 'collecting' as FALSE is harmless:
+     any flip after the copy has blackened them.
+
+     Most targets are not gray, even during a collection, so NoneGray looks
+     for one that is without the heap lock.  Only from there on is the lock
+     needed. *)
+  VAR i: INTEGER;
   BEGIN
-    IF collectorState = CollectorState.Zero THEN RETURN END;
+    IF NOT AtomicBoolean.Load (collecting, AtomicBoolean.Order.Acquire) THEN RETURN END;
     IF (dst = NIL) OR (map = NIL) OR (n <= 0) THEN RETURN END;
+    i := NoneGray (dst, map, n, stride);
+    IF i >= n THEN RETURN END;
     TRY
       RTOS.LockHeap();
       (* With the heap locked, collectorOn means this thread is the
          collector, which needs no barrier. *)
       IF collectorOn THEN RETURN END;
-      FOR i := 0 TO n - 1 DO
+      REPEAT
         RTHeapMap.WalkMap (dst + i * stride, map, blockChecker);
-      END;
+        INC (i);
+        INC (i, NoneGray (dst + i * stride, map, n - i, stride));
+      UNTIL i >= n;
     FINALLY
       RTOS.UnlockHeap();
     END;
   END CheckLoadTracedBlock;
+
+PROCEDURE NoneGray (dst, map: ADDRESS;  n, stride: INTEGER): INTEGER =
+  (* The number of elements before the first that may refer to a gray object;
+     n if there is none.  An element whose map is more than a list of
+     references, one with an array in it say, always may.
+
+     The heap need not be locked.  As in the barrier for a single reference,
+     the header is loaded with acquire: if its gray bit is clear, this thread
+     sees the object as the thread that cleaned it left it (StoreHeader).  And
+     no object that a thread can refer to turns gray while threads run. *)
+  TYPE Op = RTMapOp.T;
+  VAR p := dst;  pc, x, ref: ADDRESS;  op: Op;
+  BEGIN
+    IF LOOPHOLE (map, RTMapOp.PC)^ = Op.Ref
+      AND LOOPHOLE (map + ADRSIZE (Op), RTMapOp.PC)^ = Op.Stop THEN
+      (* an array of references *)
+      FOR i := 0 TO n - 1 DO
+        ref := LOOPHOLE (p, RTMapOp.AP)^;
+        IF ref # NIL AND Word.And (LOOPHOLE (ref, Word.T), 1) = 0
+          AND LOOPHOLE (AtomicInteger.Load (
+                          LOOPHOLE (ref - ADRSIZE (Header),
+                                    UNTRACED REF AtomicInteger.T)^,
+                          AtomicInteger.Order.Acquire), Header).gray THEN
+          RETURN i;
+        END;
+        INC (p, stride);
+      END;
+      RETURN n;
+    END;
+
+    FOR i := 0 TO n - 1 DO
+      pc := map;  x := p;
+      LOOP
+        op := LOOPHOLE (pc, RTMapOp.PC)^;
+        INC (pc, ADRSIZE (Op));
+        CASE op OF
+        | Op.Stop => EXIT;
+        | Op.Ref =>
+            ref := LOOPHOLE (x, RTMapOp.AP)^;
+            IF ref # NIL AND Word.And (LOOPHOLE (ref, Word.T), 1) = 0
+              AND LOOPHOLE (AtomicInteger.Load (
+                              LOOPHOLE (ref - ADRSIZE (Header),
+                                        UNTRACED REF AtomicInteger.T)^,
+                              AtomicInteger.Order.Acquire), Header).gray THEN
+              RETURN i;
+            END;
+            INC (x, ADRSIZE (ADDRESS));
+        | Op.Skip_1 .. Op.Skip_8 =>
+            INC (x, RTMapOp.OpSize [op]);
+        | Op.SkipF_1 .. Op.SkipF_8 =>
+            INC (x, RTMapOp.GetInt (pc, RTMapOp.OpArgBytes [op]));
+        | Op.SkipB_1 .. Op.SkipB_8 =>
+            DEC (x, RTMapOp.GetInt (pc, RTMapOp.OpArgBytes [op]));
+        ELSE
+            RETURN i;
+        END;
+      END;
+      INC (p, stride);
+    END;
+    RETURN n;
+  END NoneGray;
 
 TYPE BlockChecker = RTHeapMap.Visitor OBJECT OVERRIDES apply := CheckBlockRef END;
 
@@ -2302,8 +2423,8 @@ PROCEDURE CheckBlockRef (<*UNUSED*> self: BlockChecker;  cp: ADDRESS) =
     IF ref = NIL THEN RETURN END;
     IF Word.And (LOOPHOLE (ref, Word.T), 1) # 0 THEN RETURN END;
     WITH h = HeaderOf (LOOPHOLE (ref, RefReferent)) DO
-      IF GetTypecode (h) = RT0.TextLitTypecode THEN RETURN END;
-      IF NOT Gray (h) THEN RETURN END;
+      IF h.typecode = RT0.TextLitTypecode THEN RETURN END;
+      IF NOT h.gray THEN RETURN END;
       p := Word.RightShift (LOOPHOLE (ref, Word.T), LogBytesPerPage);
       WITH page = PageToRef (p) DO
         CollectorOn();
@@ -2318,19 +2439,23 @@ PROCEDURE CheckStoreTraced (dst: REFANY) =
      The fast-path inline guard for this operation has already noticed that the
      target object was not dirty.  We now record that the target object and the
      page in which it resides is dirty. *)
-  VAR p := Word.RightShift (LOOPHOLE(dst, Word.T), LogBytesPerPage);
+  VAR
+    p := Word.RightShift (LOOPHOLE(dst, Word.T), LogBytesPerPage);
+    new: Header;
   BEGIN
     INC(checkStoreTraced);		 (* race, so only approximate *)
     WITH h = HeaderOf (LOOPHOLE(dst, RefReferent)), page = PageToRef(p) DO
       TRY
         RTOS.LockHeap();
-        <*ASSERT GetTypecode (h) # RT0.TextLitTypecode*>
-        <*ASSERT NOT Gray (h) *>
+        <*ASSERT h.typecode # RT0.TextLitTypecode*>
+        <*ASSERT NOT h.gray*>
         WITH d = page.desc DO
-          IF RT0.Dirty (h) THEN
+          IF h.dirty THEN
             <*ASSERT NOT d.clean*>
           ELSE
-            RT0.SetDirty (h, TRUE);
+            new := h^;
+            new.dirty := TRUE;
+            StoreHeader (h, new);
             IF d.clean THEN
               d.clean := FALSE;
               IF perfOn THEN PerfChange(page); END;

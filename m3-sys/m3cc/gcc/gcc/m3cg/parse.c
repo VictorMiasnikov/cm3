@@ -3017,9 +3017,8 @@ debug_struct (void)
 static PCSTR current_unit_name; /* not nul terminated */
 static size_t current_unit_name_length;
 
-/* the exported interfaces */
-static long exported_interfaces;
-static PCSTR exported_interfaces_names [100];
+/* the names of the exported interfaces, as IDENTIFIER_NODEs */
+static GTY(()) VEC(tree, gc) *exported_interfaces;
 
 /*================================= SUPPORT FOR INITIALIZED DATA CREATION ===*/
 
@@ -3461,7 +3460,8 @@ static tree
 m3_c_record (UINT32 id, int depth)
 /* The C struct of the record type 'id': a field for each of the record's,
    at the record's offset, of m3_c_type's type.  A field with no C type
-   here is an integer, or bytes, of its size, and one not on a byte
+   here is an integer, or bytes, of its size, one that is not aligned as
+   its type is is bytes, and one not on a byte
    boundary a bit-field: as C would have it, as far as passing the struct
    goes.  NULL if 'id' is not a record that M3CG declared. */
 {
@@ -3498,6 +3498,15 @@ m3_c_record (UINT32 id, int depth)
       type = m3_c_type (f->my_id, bits, depth);
       if (!type)
         type = m3_c_int (bits, false);
+      /* A packed field need not be aligned as its type is.  C has no such
+         field, unless its struct is a packed one, and M3C declares it as
+         bytes.  As its type it would have GCC pass the struct in memory. */
+      if (type)
+      {
+        UINT64 type_align = MIN (TYPE_ALIGN (type), BITS_PER_WORD);
+        if (offset % type_align != 0 || r->size % type_align != 0)
+          type = NULL_TREE;
+      }
       if (!type)
         type = m3_c_array (t_word_8, bits / BITS_PER_UNIT);
     }
@@ -4256,15 +4265,15 @@ generate_fault (int code ATTRIBUTE_UNUSED)
 
 M3CG_HANDLER (BEGIN_UNIT)
 {
-  exported_interfaces = 0;
+  exported_interfaces = NULL;
 }
 
 M3CG_HANDLER (END_UNIT)
 {
   gcc_assert (current_block == NULL_TREE);
   debug_tag ('i', NO_UID, "_%.*s", sizet_to_int (current_unit_name_length), current_unit_name);
-  for (long j = 0; j < exported_interfaces; ++j)
-    debug_field_name (exported_interfaces_names [j]);
+  for (UINT j = 0; j < VEC_length (tree, exported_interfaces); ++j)
+    debug_field_name (IDENTIFIER_POINTER (VEC_index (tree, exported_interfaces, j)));
   debug_struct ();
   if (fault_proc != NULL_TREE)
     emit_fault_proc ();
@@ -4277,11 +4286,8 @@ M3CG_HANDLER (IMPORT_UNIT)
 
 M3CG_HANDLER (EXPORT_UNIT)
 {
-  name = IDENTIFIER_POINTER (get_identifier_with_length (name, name_length));
-  if (exported_interfaces == COUNT_OF (exported_interfaces_names))
-    fatal_error ("internal limit exporting more than 100 interfaces");
   /* remember the set of exported interfaces */
-  exported_interfaces_names [exported_interfaces++] = name;
+  VEC_safe_push (tree, gc, exported_interfaces, get_identifier_with_length (name, name_length));
 }
 
 M3CG_HANDLER (SET_SOURCE_FILE)
@@ -5868,7 +5874,10 @@ M3CG_HANDLER (SET_MEMBER)
   tree bit_in_word;
   tree word_ref = m3cg_set_member_ref (type, &bit_in_word);
   tree t = m3_build2 (BIT_AND_EXPR, t_word, word_ref, bit_in_word);
-  t = m3_build2 (NE_EXPR, boolean_type_node, t, m3_cast (t_word, v_zero));
+  /* The result has the M3CG type, not boolean_type_node: a call passes an
+     argument as built, so a one-byte boolean passed as an INTEGER would
+     leave the parameter's upper bits as the register or slot had them. */
+  t = m3_build2 (NE_EXPR, type, t, m3_cast (t_word, v_zero));
   EXPR_PUSH (t);
 }
 
@@ -5894,7 +5903,8 @@ m3cg_set_compare_eq_or_ne (UINT64 n, tree type, enum tree_code code)
   EXPR_PUSH (size_int (n));
   m3_pop_param (t_word);
   m3_call_direct (memcmp_proc, TREE_TYPE (TREE_TYPE (memcmp_proc)));
-  EXPR_REF (-1) = m3_build2 (code, boolean_type_node, EXPR_REF (-1), m3_cast (t_int_32, v_zero));
+  /* The M3CG type, as for set_member. */
+  EXPR_REF (-1) = m3_build2 (code, type, EXPR_REF (-1), m3_cast (t_int_32, v_zero));
 }
 
 M3CG_HANDLER (SET_EQ)
@@ -6435,9 +6445,23 @@ M3CG_HANDLER (ABORT)
   add_stmt (generate_fault (code));
 }
 
+/* The value of v, computed here, once.  A check needs it: the check and the
+   uses of the value after it must not each load it, or another thread could
+   change it after it was checked.  */
+static tree
+m3_compute_once (tree v)
+{
+  if (CONSTANT_CLASS_P (v))
+    return v;
+  tree type = TREE_TYPE (v);
+  tree temp = declare_temp (type);
+  add_stmt (build2 (MODIFY_EXPR, type, temp, v));
+  return temp;
+}
+
 M3CG_HANDLER (CHECK_NIL)
 {
-  EXPR_REF (-1) = m3_convert (t_addr, EXPR_REF (-1));
+  EXPR_REF (-1) = m3_compute_once (m3_convert (t_addr, EXPR_REF (-1)));
   add_stmt (build3 (COND_EXPR, t_void,
 		    m3_build2 (EQ_EXPR, boolean_type_node, EXPR_REF (-1), v_null),
 		    generate_fault (code),
@@ -6446,7 +6470,7 @@ M3CG_HANDLER (CHECK_NIL)
 
 M3CG_HANDLER (CHECK_LO)
 {
-  EXPR_REF (-1) = m3_convert (type, EXPR_REF (-1));
+  EXPR_REF (-1) = m3_compute_once (m3_convert (type, EXPR_REF (-1)));
   add_stmt (build3 (COND_EXPR, t_void,
                     m3_build2 (LT_EXPR,
                                boolean_type_node,
@@ -6458,7 +6482,7 @@ M3CG_HANDLER (CHECK_LO)
 
 M3CG_HANDLER (CHECK_HI)
 {
-  EXPR_REF (-1) = m3_convert (type, EXPR_REF (-1));
+  EXPR_REF (-1) = m3_compute_once (m3_convert (type, EXPR_REF (-1)));
   add_stmt (build3 (COND_EXPR, t_void,
                     m3_build2 (GT_EXPR,
                                boolean_type_node,
@@ -6470,7 +6494,7 @@ M3CG_HANDLER (CHECK_HI)
 
 M3CG_HANDLER (CHECK_RANGE)
 {
-  EXPR_REF (-1) = m3_convert (type, EXPR_REF (-1));
+  EXPR_REF (-1) = m3_compute_once (m3_convert (type, EXPR_REF (-1)));
   add_stmt (build3 (COND_EXPR, t_void,
                     m3_build2 (TRUTH_ORIF_EXPR, boolean_type_node,
                                m3_build2 (LT_EXPR,
@@ -6488,6 +6512,7 @@ M3CG_HANDLER (CHECK_RANGE)
 M3CG_HANDLER (CHECK_INDEX)
 {
   type = m3_unsigned_type (type);
+  EXPR_REF (-2) = m3_compute_once (EXPR_REF (-2));
   add_stmt (build3 (COND_EXPR, t_void,
                     m3_build2 (GE_EXPR, boolean_type_node,
                                m3_convert (type, EXPR_REF (-2)),

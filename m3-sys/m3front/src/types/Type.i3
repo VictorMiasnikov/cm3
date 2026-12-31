@@ -97,7 +97,16 @@ PROCEDURE IsStructured (t: T): BOOLEAN;
 
 PROCEDURE LoadScalar (t: T);
 (* If 't' is not a structured type, generate code to load the scalar
-   pointed to by the address on the CG stack *)
+   pointed to by the address on the CG stack, and to check it with
+   CheckTorn *)
+
+PROCEDURE CheckTorn (t: T);
+(* The value on the CG stack was loaded as a 't' from memory that another
+   thread may write.  If 't' is a subrange of LONGINT that takes two loads,
+   and the halves of two of its values can make a value outside it, or if it
+   was loaded in pieces (CG.Loaded_in_pieces) and some pattern of the bits of
+   't' is no value of it, generate code to check the value.  Later checks are dropped because 't' is
+   trusted. *)
 
 PROCEDURE Typename (t: T; VAR typename: M3ID.T);
 
@@ -151,9 +160,13 @@ PROCEDURE LoadInfo (t: T;  offset: INTEGER;  addr := FALSE);
 (* loads the specified field of 't's typecell.  If 'offset' is less than
    zero, 'LoadInfo' loads the address of the typecell.  *)
 
-PROCEDURE InitValue (t: T;  zeroed: BOOLEAN);
+PROCEDURE InitValue (t: T;  zeroed: BOOLEAN;  zeroRest := FALSE);
 (* initialize the variable addressed by s0.A to an arbitrary value of type 't'.
-   If 'zeroed' the variable is assumed to already have all bits set to zero. *)
+   If 'zeroed' the variable is assumed to already have all bits set to zero.
+   If 'zeroRest' (and not 'zeroed'), every bit that 't' gives no value of
+   its own is set to zero too, so that even a 't' of which every bit pattern
+   is a value (INTEGER, CHAR, a float) starts with a fixed one: what a local
+   variable's uninitialised storage holds is not one in C or LLVM. *)
 
 PROCEDURE Zero (t: T);
 (* initialize the variable of type 't' addressed by s0.A to zeros. *)

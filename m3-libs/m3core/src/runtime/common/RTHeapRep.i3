@@ -167,15 +167,13 @@ TYPE
 CONST
   (* 1 word filler *)
   Fill_1_type: Typecode = 0; (* = NilTypecode, for zero-filled pages *)
-VAR
-  FillHeader1: Header;
+  FillHeader1 = Header{typecode := Fill_1_type, dirty := FALSE};
 
 CONST
   (* multi-word filler, the second word is the total size of the object,
      in bytes *)
   Fill_N_type: Typecode = LAST(Typecode);
-VAR
-  FillHeaderN: Header;
+  FillHeaderN = Header{typecode := Fill_N_type, dirty := FALSE};
 
 PROCEDURE InsertFiller(start: RefHeader; n: INTEGER);
 
@@ -213,6 +211,11 @@ PROCEDURE LongAlloc (size, alignment: CARDINAL;
    "alignment" byte boundary from the allocation pool "pool".
    If the request cannot be satisfied, "NIL" is returned.
    LL >= RTOS.LockHeap. *)
+
+PROCEDURE InCollector (): BOOLEAN;
+(* Whether the calling thread is running the collector.  The collector
+   allocates objects for itself while it runs (its Mover, for one), and
+   the allocator must not call "RTAllocator.callback" for those. *)
 
 (* Objects in the traced heap are allocated from "pools". *)
 TYPE
@@ -318,9 +321,10 @@ PROCEDURE VisitAllRefs (proc: RefVisitor);
 (* Visit all the traced references in the heap, and call proc.visit for
    each one of them.  Garbage collection is disabled during that visit and
    you should refrain from allocating memory in proc.  The other threads
-   are suspended during the visit, so proc must not call malloc or free
-   (no untraced NEW or DISPOSE) or acquire a mutex another thread could
-   hold: the suspended thread may be holding it. *)
+   are suspended during the visit, with the heap lock held so that none of
+   them is stopped while it is changing the heap.  So proc must not call
+   malloc or free (no untraced NEW or DISPOSE) or acquire a mutex another
+   thread could hold: the suspended thread may be holding it. *)
 
 (****** INITIALIZATION ******)
 

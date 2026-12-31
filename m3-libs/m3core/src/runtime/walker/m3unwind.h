@@ -4,7 +4,7 @@
 /* ARM64 stackwalk can be fast via frame pointer or slow via RtlVirtualUnwind+RtlLookupFunctionEntry.
  * Fast requires Visual C++ -Oy- to keep ABI-mandated frame pointers in extra register,
  * or gcc/clang similar. */
-#ifndef _WIN32
+#if !(defined (_WIN32) || defined (__CYGWIN__))
 #include <libunwind.h>
 #else
 #include <stddef.h>
@@ -70,8 +70,8 @@ typedef struct _unw_proc_info_t {
 #endif
 
 #define M3_UNWIND_ALWAYS_FAST    M3UNWIND_I386
-#define M3_UNWIND_SOMETIMES_FAST ARM || ARM64
-
+#define M3_UNWIND_SOMETIMES_FAST (ARM || ARM64)
+/*#define M3_UNWIND_ALWAYS_SLOW  (AMD64 || (!M3UNWIND_TEST && (ARM || ARM64)))*/
 
 /* This is ARM64 ABI-mandated, what frame pointer register points to.
 * This is a thread local linked list on the stack, for fast
@@ -85,17 +85,12 @@ typedef struct _unw_context_fast_t {
 /* This is allocated with an allocator that does not honor 16byte alignment,
  * therefore, it is oversized and dynamically aligned. */
 typedef struct _unw_context_t {
+  unw_context_fast_t fast;
 #if M3_UNWIND_HAS_FUNCTION_ENTRY
   UINT8 contextBytes[sizeof(CONTEXT) + 16];
   CONTEXT* pcontext; /* Points into contextBytes, for debugging convenience. */
-#endif
-#if M3_UNWIND_ALWAYS_FAST || M3_UNWIND_SOMETIMES_FAST
-  unw_context_fast_t fast;
-#endif
-#if M3_UNWIND_SOMETIMES_FAST
   BOOL is_fast;
 #endif
-  UCHAR stack_aligned; /* frame 7, stack 15, switched with is_fast */
 } unw_context_t;
 
 /* Cursor is conceptually just context, but it
@@ -108,12 +103,9 @@ typedef struct _unw_cursor_t {
   SIZE_T StackHigh;        /* to terminate unwind at end of stack */
 #if M3_UNWIND_HAS_FUNCTION_ENTRY
   PRUNTIME_FUNCTION FunctionEntry;
-  size_t ImageBase;
-#endif
-#if M3_UNWIND_SOMETIMES_FAST
+  SIZE_T ImageBase;
   BOOL is_fast;
 #endif
-  UCHAR stack_aligned; /* frame 7, stack 15, switched with is_fast */
 } unw_cursor_t;
 
 /* unw_getcontext must be a tailcall OR it must unwind its context.
@@ -122,9 +114,13 @@ typedef struct _unw_cursor_t {
  *  void unw_getcontext(unw_context_t* context);
  * RtlCaptureContext does not set LR. This is OK but impacts attempts to do fast
  * walk. */
+#if M3_UNWIND_HAS_FUNCTION_ENTRY
 int unw_getcontext_internal(unw_context_t* context);
 PCONTEXT m3_unwind_wincontext(unw_context_t* uc);
-#define unw_getcontext(c) (unw_getcontext_internal(c) ? RtlCaptureContext(m3_unwind_wincontext(c)) : 0)
+#define unw_getcontext(c) (unw_getcontext_internal(c) ? RtlCaptureContext(m3_unwind_wincontext(c)) : ((void)0))
+#else
+void unw_getcontext(unw_context_t* context);
+#endif
 
 void unw_get_reg(unw_cursor_t*, unsigned short, size_t*);
 #define UNW_REG_IP 1

@@ -335,6 +335,12 @@ PROCEDURE IsStructured (t: T): BOOLEAN =
 PROCEDURE LoadScalar (t: T) =
   BEGIN
     t := Check (t);
+    DoLoadScalar (t);
+    CheckTorn (t);
+  END LoadScalar;
+
+PROCEDURE DoLoadScalar (t: T) =
+  BEGIN
     CASE t.info.class OF
     | Class.Integer, Class.Longint, Class.Real, Class.Longreal, Class.Extended,
       Class.Enum, Class.Object, Class.Opaque, Class.Procedure,
@@ -351,7 +357,86 @@ PROCEDURE LoadScalar (t: T) =
     | Class.Error, Class.Named, Class.Array, Class.OpenArray, Class.Record =>
         (* skip -- either it's structured or it's an error *)
     END;
-  END LoadScalar;
+  END DoLoadScalar;
+
+(*EXPORTED*)
+PROCEDURE CheckTorn (t: T) =
+  VAR min, max: Target.Int;  u: T;
+  BEGIN
+    t := Check (t);
+    IF NOT Host.doRangeChk THEN RETURN END;
+    IF CG.Loaded_in_pieces () THEN
+      IF HasSpareBits (t) AND GetBounds (t, min, max) THEN
+        CG.Check_range (t.info.stk_type, min, max,
+                        CG.RuntimeError.ValueOutOfRange);
+      END;
+      RETURN;
+    END;
+    IF t.info.size <= Target.Word.size THEN RETURN END;
+    u := StripPacked (t);
+    IF u.info.class = Class.Subrange AND IsSubtype (u, LInt.T)
+      AND GetBounds (u, min, max) AND CanTear (min, max) THEN
+      CG.Check_range (Target.Longint.cg_type, min, max,
+                      CG.RuntimeError.ValueOutOfRange);
+    END;
+  END CheckTorn;
+
+PROCEDURE HasSpareBits (t: T): BOOLEAN =
+  (* Do t's bits have values that are no value of t?  Then a mixture of the
+     bits of two values of t can be one. *)
+  VAR u: T;  min, max, n, half: Target.Int;
+  BEGIN
+    IF t = NIL THEN RETURN FALSE END;
+    t := Check (t);
+    u := StripPacked (t);
+    IF (u.info.class # Class.Enum AND u.info.class # Class.Subrange)
+      OR NOT GetBounds (u, min, max) THEN RETURN FALSE END;
+    IF TInt.EQ (min, TInt.Zero) THEN
+      (* [0 .. 2^k - 1] uses them all: the rest are always zero *)
+      RETURN NOT (TInt.Add (max, TInt.One, n) AND IsPower2 (n))
+             AND NOT TInt.EQ (max, Target.Integer.max)
+             AND NOT TInt.EQ (max, Target.Longint.max);
+    END;
+    (* so does [-2^k .. 2^k - 1], where 2^k is the weight of the sign *)
+    IF t.info.size >= Target.Longint.size THEN
+      RETURN NOT (TInt.EQ (min, Target.Longint.min)
+                  AND TInt.EQ (max, Target.Longint.max));
+    END;
+    half := TInt.One;
+    FOR i := 1 TO t.info.size - 1 DO
+      IF NOT TInt.Add (half, half, half) THEN RETURN TRUE END;
+    END;
+    RETURN NOT (TInt.Add (max, TInt.One, n) AND TInt.EQ (n, half)
+                AND TInt.Subtract (TInt.Zero, half, n) AND TInt.EQ (n, min));
+  END HasSpareBits;
+
+PROCEDURE IsPower2 (READONLY n: Target.Int): BOOLEAN =
+  VAR p := TInt.One;
+  BEGIN
+    WHILE TInt.LT (p, n) DO
+      IF NOT TInt.Add (p, p, p) THEN RETURN FALSE END;
+    END;
+    RETURN TInt.EQ (p, n);
+  END IsPower2;
+
+PROCEDURE CanTear (READONLY min, max: Target.Int): BOOLEAN =
+  (* Can the high word of one value in [min..max] and the low word of another
+     make a value outside [min..max]?  Not if all the values have the same
+     high word, nor if every low word goes with every high word, as in
+     [0L .. LAST (LONGINT)]. *)
+  VAR
+    half, word, hi0, hi1, lo0, lo1, all: Target.Int;
+    ok := TInt.FromInt (16_10000, half)
+          AND TInt.Multiply (half, half, word)
+          AND TInt.Subtract (word, TInt.One, all)
+          AND TInt.Div (min, word, hi0) AND TInt.Mod (min, word, lo0)
+          AND TInt.Div (max, word, hi1) AND TInt.Mod (max, word, lo1);
+  BEGIN
+    <*ASSERT ok*>
+    <*ASSERT Target.Word.size = 32*>
+    RETURN TInt.LT (hi0, hi1)
+      AND NOT (TInt.EQ (lo0, TInt.Zero) AND TInt.EQ (lo1, all));
+  END CanTear;
 
 (*EXPORTED*)
 PROCEDURE BeginSetGlobals () =
@@ -842,14 +927,21 @@ PROCEDURE GenCellPtrs (): INTEGER =
 (********************** variable initialization **************************)
 
 (*EXPORTED*)
-PROCEDURE InitValue (t: T;  zeroed: BOOLEAN) =
+PROCEDURE InitValue (t: T;  zeroed: BOOLEAN;  zeroRest := FALSE) =
   VAR c1, c2: INTEGER;  tmp: CG.Val;
   BEGIN
     t := Check (t);
+    IF zeroed THEN zeroRest := FALSE END;
 
     c1 := InitCost (t, zeroed);
     IF (c1 = 0) THEN
-      CG.Discard (CG.Type.Addr);
+      IF zeroRest THEN
+        (* the type needs no value, but the variable gets one: zero *)
+        CG.Boost_addr_alignment (t.info.alignment);
+        Zero (t);
+      ELSE
+        CG.Discard (CG.Type.Addr);
+      END;
       RETURN;
     END;
 
@@ -860,8 +952,9 @@ PROCEDURE InitValue (t: T;  zeroed: BOOLEAN) =
         CG.Boost_addr_alignment (t.info.alignment);
         Zero (t);
         RETURN;
-      ELSIF (c1 > 2 * c2) THEN
-        (* it will pay to zero the variable first *)
+      ELSIF (c1 > 2 * c2) OR (zeroRest AND IsStructured (t)) THEN
+        (* it will pay to zero the variable first; or a record or array
+           must be zero where its parts' defaults do not store *)
         tmp := CG.Pop ();
         CG.Push (tmp);
         CG.Boost_addr_alignment (t.info.alignment);

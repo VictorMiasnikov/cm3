@@ -9,7 +9,7 @@ MODULE M3x86 EXPORTS M3x86, M3x86Rep;
 
 IMPORT Wr, Text, Fmt, IntRefTbl, Word;
 IMPORT M3CG, M3ID, M3CG_Ops, Target, TFloat;
-IMPORT TIntN, TWordN;
+IMPORT TInt, TIntN, TWordN;
 IMPORT M3ObjFile, TargetMap;
 
 FROM TargetMap IMPORT CG_Bytes;
@@ -103,6 +103,7 @@ REVEAL
         alloca_id       := M3ID.NoID;
         chkstk_id       := M3ID.NoID;
         calling_alloca  := FALSE;
+        proc_alloca     := FALSE; (* the current procedure calls alloca *)
       OVERRIDES
         NewVar := NewVar;
         next_label := next_label;
@@ -1443,6 +1444,7 @@ PROCEDURE begin_procedure (u: U;  p: Proc) =
     u.proc_reguse[EBX] := FALSE;
     u.proc_reguse[ESI] := FALSE;
     u.proc_reguse[EDI] := FALSE;
+    u.proc_alloca := FALSE;
 
     realproc.offset := u.obj.cursor(Seg.Text);
     realproc.bound := TRUE;
@@ -1910,6 +1912,8 @@ PROCEDURE procedure_epilogue (u: U) =
       u.cg.set_label(u.exit_proclabel);
     END;
 
+    IF u.proc_alloca THEN RestoreStackPointer(u) END;
+
     IF u.proc_reguse[EDI] THEN
       u.cg.popOp(u.cg.reg[EDI]);
     ELSE
@@ -1944,6 +1948,23 @@ PROCEDURE procedure_epilogue (u: U) =
       u.cg.noargOp(Op.oRET);
     END
   END procedure_epilogue;
+
+PROCEDURE RestoreStackPointer (u: U) =
+  (* The prologue pushes EBX, ESI and EDI, those that the procedure uses,
+     just below the frame.  Alloca, for the jmp_buf of a TRY, has since
+     lowered ESP, so point it at the last of them again, for the epilogue's
+     pops: lea esp, [ebp - framesize - 4 * the number pushed].
+
+     end_procedure rounds framesize up, after the epilogue, as here. *)
+  VAR below := Word.And(u.current_proc.framesize + 3, 16_FFFFFFFC);
+  BEGIN
+    IF u.proc_reguse[EBX] THEN INC(below, 4) END;
+    IF u.proc_reguse[ESI] THEN INC(below, 4) END;
+    IF u.proc_reguse[EDI] THEN INC(below, 4) END;
+    u.obj.append(Seg.Text, 16_8D, 1);
+    u.obj.append(Seg.Text, 16_A5, 1);
+    u.obj.append(Seg.Text, -below, 4);
+  END RestoreStackPointer;
 
 (*------------------------------------------------------------ load/store ---*)
 
@@ -3694,10 +3715,36 @@ PROCEDURE check_nil (u: U;  code: RuntimeError) =
     END;
   END check_nil;
 
+(* The register allocator keeps the bounds of a register's value as an
+   INTEGER's.  They say nothing of a 64-bit value, whose low word the register
+   holds: its bounds are its type's, and a check does not narrow them. *)
+
+PROCEDURE reg_bounds (u: U;  type: IType;  reg: Regno;  VAR lo, hi: TIntN.T) =
+  BEGIN
+    IF TypeIs64(type) THEN
+      lo := TIntN.FromTargetInt(TInt.Min64, CG_Bytes[type]);
+      hi := TIntN.FromTargetInt(TInt.Max64, CG_Bytes[type]);
+    ELSE
+      lo := u.vstack.lower(reg);
+      hi := u.vstack.upper(reg);
+    END;
+  END reg_bounds;
+
+PROCEDURE set_reg_lower (u: U;  type: IType;  reg: Regno;  READONLY lo: TIntN.T) =
+  BEGIN
+    IF NOT TypeIs64(type) THEN u.vstack.set_lower(reg, lo) END;
+  END set_reg_lower;
+
+PROCEDURE set_reg_upper (u: U;  type: IType;  reg: Regno;  READONLY hi: TIntN.T) =
+  BEGIN
+    IF NOT TypeIs64(type) THEN u.vstack.set_upper(reg, hi) END;
+  END set_reg_upper;
+
 PROCEDURE check_lo (u: U;  type: IType;  READONLY j: Target.Int;  code: RuntimeError) =
   (* IF (s0.type < i) THEN abort(code) *)
   VAR safelab: Label;
       i := TIntN.FromTargetInt(j, CG_Bytes[type]);
+      lo, hi: TIntN.T;
   BEGIN
     IF u.debug THEN
       u.wr.Cmd   ("check_lo");
@@ -3715,9 +3762,10 @@ PROCEDURE check_lo (u: U;  type: IType;  READONLY j: Target.Int;  code: RuntimeE
         END
       ELSE
         u.vstack.find(stack0, Force.anyreg);
-        IF TIntN.GE(u.vstack.lower(u.vstack.reg(stack0)), i) THEN
+        reg_bounds(u, type, u.vstack.reg(stack0), lo, hi);
+        IF TIntN.GE(lo, i) THEN
           (* ok *)
-        ELSIF TIntN.LT(u.vstack.upper(u.vstack.reg(stack0)), i) THEN
+        ELSIF TIntN.LT(hi, i) THEN
           reportfault(u, code);
         ELSE
           u.cg.immOp(Op.oCMP, u.vstack.op(stack0), i);
@@ -3725,7 +3773,7 @@ PROCEDURE check_lo (u: U;  type: IType;  READONLY j: Target.Int;  code: RuntimeE
           u.cg.brOp(Cond.GE, safelab);
           reportfault(u, code);
           u.cg.set_label(safelab);
-          u.vstack.set_lower(u.vstack.reg(stack0), i);
+          set_reg_lower(u, type, u.vstack.reg(stack0), i);
         END
       END
     END
@@ -3735,6 +3783,7 @@ PROCEDURE check_hi (u: U;  type: IType;  READONLY j: Target.Int;  code: RuntimeE
   (* IF (i < s0.type) THEN abort(code) *)
   VAR safelab: Label;
       i := TIntN.FromTargetInt(j, CG_Bytes[type]);
+      lo, hi: TIntN.T;
   BEGIN
     IF u.debug THEN
       u.wr.Cmd   ("check_hi");
@@ -3752,9 +3801,10 @@ PROCEDURE check_hi (u: U;  type: IType;  READONLY j: Target.Int;  code: RuntimeE
         END
       ELSE
         u.vstack.find(stack0, Force.anyreg);
-        IF TIntN.LE(u.vstack.upper(u.vstack.reg(stack0)), i) THEN
+        reg_bounds(u, type, u.vstack.reg(stack0), lo, hi);
+        IF TIntN.LE(hi, i) THEN
           (* ok *)
-        ELSIF TIntN.GT(u.vstack.lower(u.vstack.reg(stack0)), i) THEN
+        ELSIF TIntN.GT(lo, i) THEN
           reportfault(u, code);
         ELSE
           u.cg.immOp(Op.oCMP, u.vstack.op(stack0), i);
@@ -3762,7 +3812,7 @@ PROCEDURE check_hi (u: U;  type: IType;  READONLY j: Target.Int;  code: RuntimeE
           u.cg.brOp(Cond.LE, safelab);
           reportfault(u, code);
           u.cg.set_label(safelab);
-          u.vstack.set_upper(u.vstack.reg(stack0), i);
+          set_reg_upper(u, type, u.vstack.reg(stack0), i);
         END
       END
     END
@@ -3795,8 +3845,7 @@ PROCEDURE check_range (u: U;  type: IType;  READONLY xa, xb: Target.Int;  code: 
 
       u.vstack.find(stack0, Force.anyreg);
       WITH reg = u.vstack.reg(stack0) DO
-        lo := u.vstack.lower(reg);
-        hi := u.vstack.upper(reg);
+        reg_bounds(u, type, reg, lo, hi);
         IF TIntN.LE(a, lo) AND TIntN.LE(hi, b) THEN
           (* ok *)
         ELSIF TIntN.LT(hi, a) OR TIntN.LT(b, lo) THEN
@@ -3812,8 +3861,8 @@ PROCEDURE check_range (u: U;  type: IType;  READONLY xa, xb: Target.Int;  code: 
           u.cg.brOp(unscond [Cond.LE], safelab);
           reportfault(u, code);
           u.cg.set_label(safelab);
-          u.vstack.set_upper(reg, b);
-          u.vstack.set_lower(reg, a);
+          set_reg_upper(u, type, reg, b);
+          set_reg_lower(u, type, reg, a);
         ELSE
           safelab := u.cg.reserve_labels(1, TRUE);
           outrange := u.cg.reserve_labels(1, TRUE);
@@ -3824,8 +3873,8 @@ PROCEDURE check_range (u: U;  type: IType;  READONLY xa, xb: Target.Int;  code: 
           u.cg.set_label(outrange);
           reportfault(u, code);
           u.cg.set_label(safelab);
-          u.vstack.set_upper(reg, b);
-          u.vstack.set_lower(reg, a);
+          set_reg_upper(u, type, reg, b);
+          set_reg_lower(u, type, reg, a);
         END;
       END
     END
@@ -4154,6 +4203,7 @@ PROCEDURE start_call_direct (u: U;  p: Proc;  lev: INTEGER;  type: Type) =
     u.call.c_records := proc.c_records;
     <* ASSERT u.calling_alloca = FALSE *>
     u.calling_alloca := proc.is_alloca;
+    IF proc.is_alloca THEN u.proc_alloca := TRUE END;
   END start_call_direct;
 
 PROCEDURE start_call_indirect (u: U;  type: Type;  cc: CallingConvention) =
