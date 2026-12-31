@@ -137,7 +137,8 @@ declare_raises (n: Name);
 
 declare_object (t, super: TypeUID;  brand: TEXT;
                 traced: BOOLEAN;  n_fields, n_methods: INTEGER;
-                field_size: BitSize; super_typename := M3ID.NoID);
+                field_size: BitSize; field_offset : INTEGER;
+                method_offset : INTEGER; super_typename := M3ID.NoID);
 (* Object type.  The subsequent 'n_fields' occurrences of declare_field
    define the fields.  The subsequent 'n_methods' occurrences of declare_method
    define the methods.  These occurrences of declare_field and declare_formal all
@@ -349,13 +350,19 @@ init_float (o: ByteOffset;  READONLY f: Target.Float);
 import_procedure (n: Name;  n_params: INTEGER;  return: Type;
                   cc: CallingConvention;
                   return_typeid: TypeUID := 0;
-                  return_typename := M3ID.NoID): Proc;
+                  return_typename := M3ID.NoID;
+                  external := FALSE): Proc;
 (* declare and import the external procedure with name 'n' and 'n_params'
    formal parameters.  It must be a top-level (=0) procedure that returns
    values of type 'return'.  'cc' is derived from the procedure's <*EXTERNAL*>
    pragma.  The formal parameters are specified by the subsequent 'n_params'
    'declare_param' calls.  'n' is a mangled linker name
-   (e.g.: 'Interface__Procedure'). *)
+   (e.g.: 'Interface__Procedure').  'external' says the procedure was
+   declared <*EXTERNAL*>: it is implemented in C (or with one of C's
+   calling conventions), so a record VALUE parameter or a record result
+   should be passed and returned as C passes and returns it, by value,
+   not by address as between Modula-3 procedures.  A back end that does
+   not yet do that may ignore it. *)
 
 declare_procedure (n: Name;  n_params: INTEGER;  return: Type;
                    lev: INTEGER;  cc: CallingConvention;
@@ -746,13 +753,14 @@ exchange (t: MType;  u: ZType;  order: MemoryOrder);
 
 compare_exchange (t: MType;  u: ZType;  r: IType;
                   success, failure: MemoryOrder);
-(* tmp := Mem[s2.A].t;
-   IF (tmp = s1.u)
-   THEN Mem[s2.A].t := s0.u; s2.r := 1; pop(1);
-   ELSE s1.u := tmp;         s2.r := 0; pop(1);
+(* s2 is the address of the variable, s1 the address of the expected
+   value (Atomic.CompareSwap's VAR "expected"), s0 the desired value:
+   tmp := Mem[s2.A].t;
+   IF (tmp = Mem[s1.A].t)
+   THEN Mem[s2.A].t := s0.u; s2.r := 1; pop(2);
+   ELSE Mem[s1.A].t := tmp;  s2.r := 0; pop(2);
    END;
-   This is permitted to fail spuriously, leaving s1 unchanged.
-*)
+   This is permitted to fail spuriously, leaving Mem[s1.A] unchanged. *)
 
 fence (o: MemoryOrder);
 (* Memory is affected as per o *)

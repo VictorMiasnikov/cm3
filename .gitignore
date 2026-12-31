@@ -94,8 +94,15 @@ SPARC64_OPENBSD/
 SPARC64_SOLARIS/
 SPARC_LINUX/
 SPARC_SOLARIS/
+# Platform dirs under src/ are source files, not build output
+!**/src/**/
+
 bootstrap/
 concierge.log
 m3-sys/m3cc/gcc-4.7/gcc/m3cg/
 scripts/PKGS
 scripts/python/cm3-boot-
+
+# Python byte code
+__pycache__/
+*.pyc

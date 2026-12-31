@@ -18,6 +18,7 @@ Module ("TargetMap")
 Module ("TInt")
 Module ("TWord")
 Module ("TFloat")
+Module ("SoftFloat")
 
 Module ("M3FP")
 Module ("M3Buf")

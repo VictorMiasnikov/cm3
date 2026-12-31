@@ -75,6 +75,8 @@ M3CG (DECLARE_OBJECT,
       UNSIGNED_INTEGER (n_fields)
       UNSIGNED_INTEGER (n_methods)
       BITSIZE (field_size)
+      INTEGER (field_offset)
+      INTEGER (method_offset)
       M3CG_EXTRA_FIELDS (tree t;))
 M3CG (DECLARE_METHOD,
       STRING (name, name_length)
@@ -191,7 +193,10 @@ M3CG (IMPORT_PROCEDURE,
       UNSIGNED_INTEGER (n_params)
       MTYPE (return_type)
       CALLING_CONVENTION (calling_convention)
-      PROC (p))
+      PROC (p)
+      M3CG_EXTRA_FIELDS (
+        bool external; /* <*EXTERNAL*>: since M3CG version 0x121 */
+        virtual void read_extended();))
 M3CG (DECLARE_PROCEDURE,
       STRING (name, name_length)
       UNSIGNED_INTEGER (n_params)
@@ -308,8 +313,8 @@ M3CG (ABS, MTYPE (type))
 M3CG (MAX, MTYPE (type))
 M3CG (MIN, MTYPE (type))
 M3CG (ROUND,
-      MTYPE (src_t)
-      MTYPE (dst_t))
+      MTYPE2 (src_t, src_T)
+      MTYPE2 (dst_t, dst_T))
 M3CG (TRUNC,
       MTYPE (src_t)
       MTYPE (dst_t))

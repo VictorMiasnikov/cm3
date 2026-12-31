@@ -54,6 +54,10 @@ REVEAL
         mem_type    : BITS (*4*)8 FOR CG.Type := FIRST (CG.Type);
         stk_type    : BITS (*4*)8 FOR CG.Type := FIRST (CG.Type);
         indirect    : M3.Flag   := FALSE;
+        bit_offset  : INTEGER   := 0;    (* indirect: static bits past the address *)
+        bit_align   : INTEGER   := 0;    (* indirect, bit alias: the address's alignment *)
+        packed_rep  : M3.Flag   := FALSE; (* repType set by SetRepType, kept packed *)
+        bit_var     : CG.Var    := NIL;  (* indirect: holds dynamic bits, or NIL *)
         open_ok     : M3.Flag   := FALSE;
         need_addr   : M3.Flag   := FALSE;
         no_type     : M3.Flag   := FALSE; (* Type not explicitly coded. *)
@@ -61,6 +65,8 @@ REVEAL
         initDone    : M3.Flag   := FALSE;
         initZero    : M3.Flag   := FALSE; (* Initial value is all binary zeros. *)
         initPending : M3.Flag   := FALSE; (* Initialization is postponed. *)
+        checkingInit: M3.Flag   := FALSE; (* initExpr is being checked. *)
+        initReadsSelf: M3.Flag  := FALSE; (* initExpr reads the variable. *)
         initStatic  : M3.Flag   := FALSE; (* Needs RT initialization to a value
                                              from the static constant area. *)
         allocated     : M3.Flag := FALSE;
@@ -280,6 +286,13 @@ PROCEDURE TypeOf (t: T): Type.T =
     RETURN t.type;
   END TypeOf;
 
+(* EXPORTED *)
+PROCEDURE SetRepType (t: T;  rep: Type.T) =
+  BEGIN
+    t.repType    := rep;
+    t.packed_rep := TRUE;
+  END SetRepType;
+
 (* Externally dispatched-to *)
 PROCEDURE RepTypeOf (t: T): Type.T =
   VAR semType: Type.T;
@@ -297,7 +310,18 @@ PROCEDURE Check (t: T;  VAR cs: Value.CheckState) =
       type: Type.T := NIL;
   BEGIN
     type := Type.CheckInfo (TypeOf (t), info);
-    t.repType  := Type.Check (Type.StripPacked (type));
+    IF t.packed_rep
+      THEN t.repType := Type.Check (t.repType);
+      ELSE t.repType := Type.Check (Type.StripPacked (type));
+    END;
+    IF NOT t.packed_rep AND NOT Type.IsStructured (type) THEN
+      (* A scalar outside a record or array is represented as its type less
+         any BITS FOR (RepTypeOf), and that is how an assignment stores it.
+         So its size and its memory type are that type's, not the packed
+         type's: with BITS 16 FOR [-100 .. 100] a variable was stored as
+         eight bits and loaded as sixteen. *)
+      EVAL Type.CheckInfo (t.repType, info);
+    END;
     t.size     := info.size;
     t.align    := info.alignment;
     t.mem_type := info.mem_type;
@@ -342,7 +366,9 @@ PROCEDURE Check (t: T;  VAR cs: Value.CheckState) =
         AssignStmt.Check (type, t.initExpr, cs);
       END;
     ELSIF (t.initExpr # NIL) THEN
+      t.checkingInit := TRUE;
       Expr.TypeCheck (t.initExpr, cs);
+      t.checkingInit := FALSE;
       AssignStmt.Check (type, t.initExpr, cs);
 (* TODO: What if initExpr contains RT errors? *)
       dfault := Expr.ConstValue (t.initExpr);
@@ -408,13 +434,16 @@ PROCEDURE Load (t: T) =
         Module.LoadGlobalAddr (Scope.ToUnit (t), t.offset, is_const := FALSE);
         CG.Boost_addr_alignment (t.cg_align);
       ELSIF (t.indirect) THEN
-        CG.Load_addr (t.cg_var, t.offset, t.cg_align);
+        CG.Load_addr (t.cg_var, t.offset, AddrAlign (t, t.cg_align));
         (* ^Misleading name.  Actually load value and label as an address. *)
+        AddBits (t);
       ELSE
         CG.Load_addr_of (t.cg_var, t.offset, CG.GCD(t.cg_align, t.offset));
       END;
     ELSE (* simple scalar *)
-      EVAL Type.CheckInfo (t.type, type_info);
+      (* by its representation: a WITH alias of a packed field or element
+         keeps the packing, any other scalar is the type less it (Check) *)
+      EVAL Type.CheckInfo (RepTypeOf (t), type_info);
       IF (t.bss_var # NIL) THEN
         CG.Load
           (t.bss_var, 0, t.size, t.cg_align, type_info.alignment, t.stk_type);
@@ -426,8 +455,9 @@ PROCEDURE Load (t: T) =
         CG.Boost_addr_alignment (type_info.alignment);
         CG.Load_indirect (t.stk_type, 0, t.size, type_info.addr_align);
       ELSIF (t.indirect) THEN
-        CG.Load_addr (t.cg_var, t.offset, type_info.alignment);
+        CG.Load_addr (t.cg_var, t.offset, AddrAlign (t, type_info.alignment));
         (* ^Misleading name.  Actually load value and label as an address. *)
+        AddBits (t);
      (* CG.Load_indirect (t.stk_type, 0, t.size, type_info.addr_align); *)
         CG.Load_indirect
           (type_info.stk_type, 0, type_info.size, type_info.addr_align);
@@ -455,14 +485,56 @@ PROCEDURE LoadLValue (t: T) =
         CG.Load_indirect (CG.Type.Addr, 0, Target.Address.size);
       END;
     ELSIF (t.indirect) THEN
-      CG.Load_addr (t.cg_var, t.offset, type_info.alignment);
+      CG.Load_addr (t.cg_var, t.offset, AddrAlign (t, type_info.alignment));
       (* ^Misleading name.  Actually load value and label as an address. *)
+      AddBits (t);
     ELSE
       CG.Load_addr_of
         (t.cg_var, t.offset, CG.GCD (type_info.alignment, t.offset));
     END;
-    CG.Boost_addr_alignment (t.cg_align);
+    IF NOT IsBitAlias (t) THEN CG.Boost_addr_alignment (t.cg_align) END;
   END LoadLValue;
+
+PROCEDURE IsBitAlias (t: T): BOOLEAN =
+  BEGIN
+    RETURN (t.bit_offset # 0) OR (t.bit_var # NIL);
+  END IsBitAlias;
+
+PROCEDURE AddrAlign (t: T;  a: INTEGER): INTEGER =
+  (* The alignment of the address an indirect t holds: a, except that a bit
+     alias holds the base of a packed designator, with its own alignment. *)
+  BEGIN
+    IF IsBitAlias (t) THEN RETURN t.bit_align END;
+    RETURN a;
+  END AddrAlign;
+
+PROCEDURE AddBits (t: T) =
+  (* s0.A is the address an indirect t holds: add its bits (SetBitLValue). *)
+  BEGIN
+    IF (t.bit_offset # 0) THEN CG.Add_offset (t.bit_offset) END;
+    IF (t.bit_var # NIL) THEN
+      CG.Load_int (Target.Integer.cg_type, t.bit_var);
+      CG.Index_bits ();
+    END;
+  END AddBits;
+
+(* EXPORTED *)
+PROCEDURE SetBitLValue (t: T;  static_bits, base_align: INTEGER;
+                        dynamic_bits: BOOLEAN) =
+  BEGIN
+    <*ASSERT t.indirect AND t.cg_var # NIL *>
+    t.bit_offset := static_bits;
+    t.bit_align  := base_align;
+    IF dynamic_bits THEN
+      t.bit_var := CG.Declare_local (M3ID.NoID, Target.Integer.size,
+                                     Target.Integer.align,
+                                     Target.Integer.cg_type,
+                                     Type.GlobalUID (Int.T),
+                                     in_memory := t.up_level,
+                                     up_level := t.up_level, f := CG.Maybe);
+      CG.Store_int (Target.Integer.cg_type, t.bit_var);
+    END;
+  END SetBitLValue;
 
 (* EXPORTED *)
 PROCEDURE SetLValue (t: T) =
@@ -536,7 +608,11 @@ PROCEDURE AllocGlobalVarSpace (t: T) =
       size  := Target.Address.size;
       align := Target.Address.align;
       varID := M3ID.Add (t.qualName & "_INDIRECT_");
-    ELSIF OpenArrayType.Is (initRepType) THEN
+    ELSIF OpenArrayType.Is (t.type) AND OpenArrayType.Is (initRepType) THEN
+      (* Only a variable that is itself an open array is a dope.  A fixed
+         array whose initial value is an open array constant
+         (VAR a: ARRAY [0..2] OF TEXT := Names) has its own size: with a
+         dope's it overlapped the next variable. *)
       size  := Target.Address.size
                + OpenArrayType.OpenDepth(initRepType) * Target.Integer.size;
       align := MAX (Target.Address.align, Target.Integer.align);
@@ -552,13 +628,26 @@ PROCEDURE AllocGlobalVarSpace (t: T) =
     t.allocated := TRUE;
   END AllocGlobalVarSpace;
 
+PROCEDURE DeclType (t: T): Type.T =
+(* The type t is declared to the back end with: the type it is represented
+   as, which Check takes its size and memory type from.  For a scalar that
+   is its type less any BITS FOR, unless t is an alias of a packed field
+   or element; a structure is its own type.  (Declared with the packed
+   type, a local BITS 16 FOR [-100 .. 100] was to the C back end a
+   variable of sixteen bits that the code stored and loaded as eight.) *)
+  BEGIN
+    IF t.packed_rep OR Type.IsStructured (t.type) THEN RETURN t.type END;
+    RETURN RepTypeOf (t);
+  END DeclType;
+
 (* Externally dispatched-to *)
 PROCEDURE Declare (t: T): BOOLEAN =
   VAR
     size       := t.size;
     align      := t.align;
-    typeUID    := Type.GlobalUID (t.type);
-    mtype      := Type.CGType (t.type, in_memory := TRUE);
+    declType   := DeclType (t);
+    typeUID    := Type.GlobalUID (declType);
+    mtype      := Type.CGType (declType, in_memory := TRUE);
     is_struct  := Type.IsStructured (t.type);
     externName :TEXT := NIL;
     externM3ID := M3ID.NoID;
@@ -566,6 +655,7 @@ PROCEDURE Declare (t: T): BOOLEAN =
     indirect_text := " ";
   BEGIN
     Type.Compile (t.type);
+    Type.Compile (declType);
 
     t.cg_var  := NIL;
     t.bss_var := NIL;
@@ -644,7 +734,7 @@ PROCEDURE Declare (t: T): BOOLEAN =
       ELSE
         (* simple parameter *)
         (** align := FindAlignment (align, size); **)
-        Type.Typename (TypeOf (t), typename);
+        Type.Typename (declType, typename);
       END;
 
       IF debug THEN
@@ -842,6 +932,12 @@ PROCEDURE LangInit (t: T) =
     END;
   END LangInit;
 
+(* EXPORTED *)
+PROCEDURE NoteUse (t: T) =
+  BEGIN
+    IF (t.checkingInit) THEN t.initReadsSelf := TRUE END;
+  END NoteUse;
+
 PROCEDURE ForceInit (t: T) =
   BEGIN
     t.initPending := FALSE;
@@ -950,6 +1046,15 @@ PROCEDURE UserInit (t: T) =
           (* Expr.CheckUseFailure will have generated an unconditional RT error. *)
         END;
       ELSE
+        IF (t.initPending) AND (t.initReadsSelf) THEN
+          (* Its own initializer reads it, as in "VAR f: [2..4] := f": that
+             read must see a value of its type, so store the default first.
+             Deferring it to the read (as Load does for an earlier
+             initializer's read) would be too late: the read is compiled
+             after LoadLValue below, and may come while a record or array
+             is being built in place. *)
+          ForceInit (t);
+        END;
         t.initPending := FALSE;
         ArrayExpr.NoteUseTargetVar (t.initExpr);
         AssignStmt.PrepForEmit (t.type, t.initExpr, initializing := TRUE);

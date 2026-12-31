@@ -13,7 +13,7 @@ IMPORT CG, Stmt, StmtRep, Expr, Type, Error, Module, Target, TInt;
 IMPORT Token, Scanner, CallStmt, Addr, CheckExpr, ErrType;
 IMPORT M3ID, Value, NamedExpr, ArrayType, ConsExpr;
 IMPORT QualifyExpr, SetExpr, RecordExpr, ArrayExpr;
-IMPORT Variable, Procedure, OpenArrayType;
+IMPORT Variable, Procedure, OpenArrayType, RunTyme;
 IMPORT ProcExpr, ProcType, ObjectType, CallExpr, Host, Narrow;
 
 TYPE P = Stmt.T OBJECT
@@ -121,6 +121,13 @@ PROCEDURE CheckStaticRTErrExec
       | Type.Class.Record =>
         RecordExpr.CheckStaticRTErrEval (rhsExpr, (*OUT*)Code, (*OUT*)Msg);
       | Type.Class.Array, Type.Class.OpenArray =>
+        IF ArrayType.LayoutsDiffer (tlhs, trhs) THEN
+          (* The copy is of the bits as they stand, and would put the
+             elements of every row after the first in the wrong places. *)
+          Error.Msg ("CM3 restriction: an array whose rows of "
+                     & "non-byte-aligned elements are padded cannot be "
+                     & "assigned to or from an open array of them (2.3.1).");
+        END;
         ArrayExpr.CheckStaticRTErrEval (rhsExpr, (*OUT*)Code, (*OUT*)Msg);
         ArrayExpr.CheckStaticRTErrAssign
           (tlhs, rhsExpr, (*OUT*)Code, (*OUT*)Msg);
@@ -364,7 +371,8 @@ PROCEDURE DoEmit
         AssignSet (lhsRepType, rhsExpr, lhsRepTypeInfo, initializing);
     | Type.Class.Array, Type.Class.OpenArray =>
         AssignArray
-          (lhsRepType, lhsRepBaseTypeInfo, rhsExpr, lhsAlign, initializing);
+          (lhsRepType, lhsRepBaseTypeInfo, lhsRepTypeInfo.size, rhsExpr,
+           lhsAlign, initializing);
     | Type.Class.Error =>
     ELSE <*ASSERT FALSE*>
     END;
@@ -440,29 +448,40 @@ PROCEDURE CompileStruct (expr: Expr.T) =
   END CompileStruct;
 
 PROCEDURE CopyStruct
-  (lhsAlign, rhsAlign: Type.BitAlignT; bitSize: INTEGER; overlap: BOOLEAN) =
+  (lhsAlign, rhsAlign: Type.BitAlignT; bitSize: INTEGER; overlap: BOOLEAN;
+   t: Type.T;  barrier: BOOLEAN) =
 (* PRE: CGstack: RHS addr on top, LHS addr below. *)
 (* PRE: Using expression protocol. *)
 (*  Will handle a sub-byte-sized suffix. *) 
+(* 't' is the type of the value copied; 'barrier' asks for the read barrier
+   on the references the copy loads (Expr.CopyNeedsBarrier). *)
   BEGIN
     IF lhsAlign < Target.Byte
        OR rhsAlign < Target.Byte
        OR bitSize MOD Target.Byte # 0
     THEN 
-      CG.Load_indirect (Target.Word.cg_type, 0 , bitSize); 
-      CG.Store_indirect (Target.Word.cg_type, 0 , bitSize); 
-    ELSE
+      (* By loads and stores, in pieces where it is wider than a word or at
+         a bit position known only at run time. *)
       CG.Copy (bitSize, overlap);
+    ELSE
+      RunTyme.EmitCopy (t, bitSize, overlap, barrier);
       (* Expression protocol means the value is already in a temporary. *)
     END
   END CopyStruct;
+
+PROCEDURE CopySize (lhsSize, rhsSize: INTEGER): INTEGER =
+  (* The bits to copy from an RHS of rhsSize to an LHS of lhsSize. *)
+  BEGIN
+    IF 0 < rhsSize AND rhsSize < lhsSize THEN RETURN rhsSize END;
+    RETURN lhsSize;
+  END CopySize;
 
 PROCEDURE AssignRecord
   (rhsExpr: Expr.T; READONLY lhsTypeInfo: Type.Info; lhsAlign: Type.BitAlignT;
    initializing: BOOLEAN) =
   (* PRE: LHS is compiled and on TOS. *)
   (* PRE: RHS is prepped. *)
-  VAR rhsAlign: Type.BitAlignT;
+  VAR rhsAlign: Type.BitAlignT;  rhsTypeInfo: Type.Info;
   BEGIN
     (* Leave the LHS address on the CG stack, regardless of protocol. *)
     CompileStruct (rhsExpr);
@@ -474,21 +493,30 @@ PROCEDURE AssignRecord
     ELSE (* Using expression protocol. *)
       (* RHS is on top of CG stack.  LHS is below.
          Compile will have left LHS alone. *)
+      (* Copy only the bits both sides have, as in AssignArray: BITS 12 FOR
+         a record of 16 bits. *)
+      EVAL Type.CheckInfo (Expr.RepTypeOf (rhsExpr), rhsTypeInfo);
       CopyStruct
-        (lhsAlign, rhsAlign, lhsTypeInfo.size, overlap := NOT initializing);
+        (lhsAlign, rhsAlign, CopySize (lhsTypeInfo.size, rhsTypeInfo.size),
+         overlap := NOT initializing,
+         t := Expr.TypeOf (rhsExpr),
+         barrier := Expr.CopyNeedsBarrier (rhsExpr));
     END;
   END AssignRecord;
 
 PROCEDURE AssignArray
-  (lhsRepType: Type.T; READONLY lhsRepTypeInfo: Type.Info; rhsExpr: Expr.T; 
-   lhsAlign: Type.BitAlignT; initializing: BOOLEAN) =
+  (lhsRepType: Type.T; READONLY lhsRepTypeInfo: Type.Info; lhsSize: INTEGER;
+   rhsExpr: Expr.T; lhsAlign: Type.BitAlignT; initializing: BOOLEAN) =
   (* PRE: LHS is compiled and on TOS. *)
   (* PRE: RHS is prepped. *)
+  (* lhsRepTypeInfo is of the LHS's type less any packing; lhsSize is the
+     size of its type with it. *)
   VAR
     lhsVal, rhsVal : CG.Val;
     rhsAlign: Type.BitAlignT;
     rhsRepType: Type.T;
     rhsRepTypeInfo : Type.Info;
+    rhsSize: INTEGER;
     LHSIsOpen, RHSIsOpen: BOOLEAN;
   BEGIN
     IF Expr.UsesAssignProtocol (rhsExpr)
@@ -501,6 +529,8 @@ PROCEDURE AssignArray
     ELSE (* Using expression protocol. *)
       LHSIsOpen := OpenArrayType.Is (lhsRepType);
       rhsRepType := Expr.RepTypeOf (rhsExpr);
+      EVAL Type.CheckInfo (rhsRepType, rhsRepTypeInfo);
+      rhsSize := rhsRepTypeInfo.size;
       rhsRepType := Type.StripPacked (rhsRepType);
       RHSIsOpen := OpenArrayType.Is (rhsRepType);
       IF NOT RHSIsOpen AND NOT LHSIsOpen
@@ -508,8 +538,14 @@ PROCEDURE AssignArray
         CompileStruct (rhsExpr);
         rhsAlign := Expr.Alignment (rhsExpr);
         (* RHS is on top of CG stack.  LHS is below, unmolested by Compile. *)
+        (* A side that is packed may be smaller than the array less its
+           packing, which is rounded up to its alignment: an element of
+           ARRAY [0 .. 4] OF BITS 68 FOR ARRAY [0 .. 16] OF BITS 4 FOR ...
+           has 68 bits, not 72.  Copy only the bits both sides have. *)
         CopyStruct
-          (lhsAlign, rhsAlign, lhsRepTypeInfo.size, overlap := NOT initializing);
+          (lhsAlign, rhsAlign, CopySize (lhsSize, rhsSize),
+           overlap := NOT initializing,
+           t := lhsRepType, barrier := Expr.CopyNeedsBarrier (rhsExpr));
       ELSE (* Something is open. *)
         lhsVal := CG.Pop ();
         CompileStruct (rhsExpr);
@@ -531,21 +567,24 @@ PROCEDURE AssignArray
             CG.Push (rhsVal);
             CG.Open_elt_ptr (Expr.Alignment(rhsExpr));
             CG.ForceStacked ();
-            GenOpenArrayCopy (lhsVal, lhsRepType, rhsRepType);
+            GenOpenArrayCopy (lhsVal, lhsRepType, rhsRepType,
+                              barrier := Expr.CopyNeedsBarrier (rhsExpr));
           ELSE (* LHS is open and RHS is fixed. *) 
             CG.Push (lhsVal);
             CG.Open_elt_ptr (lhsAlign);
             CG.Push (rhsVal);
             EVAL Type.CheckInfo (rhsRepType, rhsRepTypeInfo);
             CopyStruct
-              (lhsAlign, rhsAlign, rhsRepTypeInfo.size, overlap := NOT initializing);
+              (lhsAlign, rhsAlign, rhsRepTypeInfo.size, overlap := NOT initializing,
+               t := rhsRepType, barrier := Expr.CopyNeedsBarrier (rhsExpr));
           END;
         ELSE (* LHS is fixed and RHS is open. *)
           CG.Push (lhsVal);
           CG.Push (rhsVal);
           CG.Open_elt_ptr (Expr.Alignment(rhsExpr));
           CopyStruct
-            (lhsAlign, rhsAlign, lhsRepTypeInfo.size, overlap := NOT initializing);
+            (lhsAlign, rhsAlign, lhsRepTypeInfo.size, overlap := NOT initializing,
+             t := lhsRepType, barrier := Expr.CopyNeedsBarrier (rhsExpr));
         END;
         CG.Free (lhsVal);
         CG.Free (rhsVal);
@@ -598,7 +637,8 @@ PROCEDURE GenOpenArrayRTShapeChecks
     END;
   END GenOpenArrayRTShapeChecks;
 
-PROCEDURE GenOpenArrayCopy (lhsDopeVal: CG.Val;  lhsRepType, rhsRepType: Type.T) =
+PROCEDURE GenOpenArrayCopy (lhsDopeVal: CG.Val;  lhsRepType, rhsRepType: Type.T;
+                           barrier: BOOLEAN) =
 (* PRE: formal lhsDopeVal is the LHS dope.
    PRE: both lhsRepType and rhsRepType are open array types.
    PRE: RHS element ptr on TOS and has been ForceStacked.
@@ -618,8 +658,12 @@ PROCEDURE GenOpenArrayCopy (lhsDopeVal: CG.Val;  lhsRepType, rhsRepType: Type.T)
       IF (i # 0) THEN CG.Multiply (Target.Word.cg_type) END;
     END;
     IF lhsDepth < rhsDepth
-    THEN CG.Copy_n (OpenArrayType.EltPack (lhsRepType), overlap := TRUE);
-    ELSE CG.Copy_n (OpenArrayType.EltPack (rhsRepType), overlap := TRUE);
+    THEN RunTyme.EmitCopy_n (OpenArrayType.NonopenEltType (lhsRepType),
+                             OpenArrayType.EltPack (lhsRepType),
+                             overlap := TRUE, barrier := barrier);
+    ELSE RunTyme.EmitCopy_n (OpenArrayType.NonopenEltType (rhsRepType),
+                             OpenArrayType.EltPack (rhsRepType),
+                             overlap := TRUE, barrier := barrier);
     END;
   END GenOpenArrayCopy;
 

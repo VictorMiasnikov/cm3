@@ -27,9 +27,11 @@ PROCEDURE BuildPgm (prog: TEXT;  READONLY units: M3Unit.Set;
                     sys_libs: Arg.List;  shared: BOOLEAN;  m: Quake.Machine) =
   VAR s := CompileUnits (prog, units, sys_libs, UK.PGMX, m);
   BEGIN
-    IF s.bootstrap_mode
-      THEN BuildBootProgram (s);
-      ELSE BuildProgram (s, shared);
+    IF NOT s.compile_only THEN
+      IF s.bootstrap_mode
+        THEN BuildBootProgram (s);
+        ELSE BuildProgram (s, shared);
+      END;
     END;
     IF s.compile_failed THEN M3Options.exit_code := 1; END;
   END BuildPgm;
@@ -38,25 +40,22 @@ PROCEDURE BuildLib (lib: TEXT;  READONLY units: M3Unit.Set;
                     sys_libs: Arg.List;  shared: BOOLEAN;  m: Quake.Machine) =
   VAR s := CompileUnits (lib, units, sys_libs, UK.LIBX, m);
   BEGIN
-    IF s.bootstrap_mode
-      THEN BuildBootLibrary (s);
-      ELSE BuildLibrary (s, shared);
+    IF NOT s.compile_only THEN
+      IF s.bootstrap_mode
+        THEN BuildBootLibrary (s);
+        ELSE BuildLibrary (s, shared);
+      END;
     END;
     IF s.compile_failed THEN M3Options.exit_code := 1; END;
   END BuildLib;
-
-PROCEDURE JustCompile (READONLY units: M3Unit.Set;
-                       sys_libs: Arg.List;  m: Quake.Machine) =
-  VAR s := CompileUnits ("noname", units, sys_libs, UK.PGMX, m);
-  BEGIN
-    IF s.compile_failed THEN M3Options.exit_code := 1; END;
-  END JustCompile;
 
 PROCEDURE BuildCPgm (prog: TEXT;  READONLY units: M3Unit.Set;
                      sys_libs: Arg.List;  shared: BOOLEAN;  m: Quake.Machine) =
   VAR s := CompileUnits (prog, units, sys_libs, UK.PGMX, m);
   BEGIN
-    BuildCProgram (s, shared);
+    IF NOT s.compile_only THEN
+      BuildCProgram (s, shared);
+    END;
     IF s.compile_failed THEN M3Options.exit_code := 1; END;
   END BuildCPgm;
 
@@ -133,6 +132,7 @@ REVEAL
     broken_linker : BOOLEAN;            (* linker can't do build_standalone() *)
     lazy_init     : BOOLEAN;            (* only initialize the main module and
                                            its imports *)
+    compile_only  : BOOLEAN;            (* compile only => only run m3front *)
     Rpath_flag    : TEXT;               (* linker needs -R switches too... *)
     link_coverage : TEXT;               (* coverage library *)
     m3_front_flags: Arg.List;           (* configuration options for the front *)
@@ -140,6 +140,7 @@ REVEAL
     parallelback  : INTEGER;            (* back-end parallelism *)
     
     delayBackend  := FALSE;             (* delay back-end? *)
+    cc_prepared   := FALSE;             (* PrepareCCompiler done? *)
   END;
 
 TYPE
@@ -148,6 +149,11 @@ TYPE
     n_args  : INTEGER;
     binding : QValue.Binding;
   END;
+
+PROCEDURE IsWindows (s: State): BOOLEAN =
+  BEGIN
+    RETURN s.target_oskind = M3Path.OSKind.Win32;
+  END IsWindows;
 
 PROCEDURE SetupNamingConventionsInternal (VAR s : State; mach : Quake.Machine) =
   VAR
@@ -187,8 +193,8 @@ PROCEDURE SetupNamingConventionsInternal (VAR s : State; mach : Quake.Machine) =
 
 PROCEDURE FormatErrorAvailableEnumValues(
     min, max: INTEGER; READONLY map: ARRAY OF TEXT): TEXT =
-VAR result := "\navailable values: ";
-BEGIN
+  VAR result := "\navailable values: ";
+  BEGIN
     FOR i := min TO max DO
       IF i # min THEN
         result := Text.Cat(result, ", ");
@@ -196,7 +202,7 @@ BEGIN
     result := Text.Cat(result, map[i]);
     END;
     RETURN result;
-END FormatErrorAvailableEnumValues;
+  END FormatErrorAvailableEnumValues;
 
 PROCEDURE ConvertStringToEnum(s: State; name : TEXT; binding: QValue.Binding;
                               min, max: INTEGER; READONLY map: ARRAY OF TEXT):
@@ -205,7 +211,6 @@ PROCEDURE ConvertStringToEnum(s: State; name : TEXT; binding: QValue.Binding;
     i : INTEGER;
     value := BindingToText (s, binding);
   BEGIN
-
     IF Text.Length (value) = 0 THEN
         Msg.FatalError (NIL, "unrecognized " & name & ": ", "(empty)",
           FormatErrorAvailableEnumValues(min, max, map));
@@ -255,10 +260,48 @@ PROCEDURE ConvertNamingConventionStringToEnum(s: State;
   END ConvertNamingConventionStringToEnum;
 
 PROCEDURE SetupNamingConventions (mach : Quake.Machine) =
-VAR s := NEW (State); (* TODO: Refactor to avoid creating garbage. *)
+  VAR s := NEW (State); (* TODO: Refactor to avoid creating garbage. *)
   BEGIN
     SetupNamingConventionsInternal (s, mach);
   END SetupNamingConventions;
+
+PROCEDURE SetupEHModel (mach : Quake.Machine) =
+  (* The one place the exception-handling model is decided.  ex_stack (C++
+     zero-cost EH) when the configuration asks for the stack walker and the
+     back end emits C++ EH, which only the C back end does; ex_frame
+     (setjmp/longjmp) when it doesn't ask.  Asking with any other back end
+     is an error: its code would be ex_frame while the front end compiled
+     for ex_stack.  The model goes to quake as M3_EH_MODEL, for m3core's
+     choice of runtime, and to Mx.EHModel, for the link files. *)
+  VAR
+    s := NEW (State);
+    walker: BOOLEAN;
+    value: QValue.Binding;
+    mode: Target.M3BackendMode_t;
+  BEGIN
+    s.machine := mach;
+    s.config_file := MxConfig.FindFile ();
+    walker := GetConfigBool (s, "M3_USE_STACK_WALKER", FALSE);
+    value := GetDefn (s, "M3_BACKEND_MODE");
+    IF value = NIL THEN value := GetDefn (s, "BACKEND_MODE"); END;
+    IF value = NIL THEN RETURN END;  (* CompileUnits reports it *)
+    mode := ConvertBackendModeStringToEnum (s, value);
+    IF walker AND NOT mode IN Target.BackendCSet THEN
+      ConfigErr (s, "M3_USE_STACK_WALKER",
+        "the stack walker (ex_stack, C++ exception handling) needs the C "
+        & "back end, but M3_BACKEND_MODE is " & Target.BackendModeStrings[mode]
+        & "; leave M3_USE_STACK_WALKER unset for this back end (ex_frame)");
+    END;
+    IF walker
+      THEN Mx.EHModel := Mx.EHModelStack;
+      ELSE Mx.EHModel := Mx.EHModelFrame;
+    END;
+    TRY
+      Quake.Define (mach, "M3_EH_MODEL", Mx.EHModel);
+    EXCEPT Quake.Error (msg) =>
+      ConfigErr (s, "M3_EH_MODEL", msg);
+    END;
+  END SetupEHModel;
 
 PROCEDURE CompileUnits (main     : TEXT;
                READONLY units    : M3Unit.Set;
@@ -308,12 +351,22 @@ PROCEDURE CompileUnits (main     : TEXT;
       END;
     END;
 
-    IF NOT Target.Init (s.target, GetConfigItem (s, "OS_TYPE", "POSIX"), s.m3backend_mode) THEN
+    IF NOT Target.Init (s.target, GetConfigItem (s, "OS_TYPE", "POSIX"),
+                        s.m3backend_mode) THEN
       Msg.FatalError (NIL, "unrecognized target machine: TARGET = ", s.target);
     END;
 
     Target.Has_stack_walker := GetConfigBool(s, "M3_USE_STACK_WALKER",
                                              Target.Has_stack_walker);
+    WITH format = GetConfigItem (s, "EXTENDED_FORMAT", "") DO
+      IF NOT Text.Empty (format) AND NOT Target.SetExtended (format) THEN
+        Msg.FatalError (NIL, "EXTENDED_FORMAT must be \"binary64\" or \"binary128\", not ", format);
+      END;
+    END;
+    (* SetupEHModel decided the model from the same setting. *)
+    <*ASSERT (Mx.EHModel = NIL)
+          OR (Target.Has_stack_walker = Text.Equal (Mx.EHModel,
+                                                    Mx.EHModelStack)) *>
 
     s.info_name   := M3Path.Join (NIL, nm.base, info_kind);
     s.m3backend   := GetConfigProc (s, "m3_backend", 4);
@@ -335,6 +388,7 @@ PROCEDURE CompileUnits (main     : TEXT;
     s.has_loader     := GetConfigBool (s, "SYS_HAS_LOADER");
     s.skip_link      := GetConfigBool (s, "M3_SKIP_LINK");
     s.keep_resolved  := NOT GetConfigBool (s, "M3_SPLIT_LIBNAMES");
+    s.compile_only   := GetConfigBool (s, "M3_COMPILE_ONLY");
     IF s.m3backend_mode IN Target.BackendIntegratedSet 
        OR s.m3backend_mode IN Target.BackendM3ccSet
     THEN
@@ -362,10 +416,10 @@ PROCEDURE CompileUnits (main     : TEXT;
     ETimer.Pop ();
     BuildSearchPaths (s);
 
-     (* WIDECHAR can be 16 or 32 bits subject to command line and config
-      * If not specified on command line, check config. Default is 16.
-      * "Unicode" means 32.
-      *)
+    (* WIDECHAR can be 16 or 32 bits subject to command line and config
+     * If not specified on command line, check config. Default is 16.
+     * "Unicode" means 32.
+     *)
     Utils.InitWidechar (s);
 
     InhaleLinkInfo (s);
@@ -395,12 +449,12 @@ PROCEDURE BindingToText (s: State; bind: QValue.Binding; default: TEXT := NIL): 
     RETURN NIL;
   END BindingToText;
 
-PROCEDURE GetConfigItem (s: State;  symbol: TEXT; default: TEXT := NIL): TEXT =
+PROCEDURE GetConfigItem (s: State; symbol: TEXT; default: TEXT := NIL): TEXT =
   BEGIN
     RETURN BindingToText (s, GetDefn (s, symbol), default);
   END GetConfigItem;
 
-PROCEDURE GetConfigProc (s: State;  symbol: TEXT;
+PROCEDURE GetConfigProc (s: State; symbol: TEXT;
                          n_args: INTEGER): ConfigProc =
   VAR x: ConfigProc;
   BEGIN
@@ -410,7 +464,7 @@ PROCEDURE GetConfigProc (s: State;  symbol: TEXT;
     RETURN x;
   END GetConfigProc;
 
-PROCEDURE GetConfigInt (s: State;  symbol: TEXT): INTEGER =
+PROCEDURE GetConfigInt (s: State; symbol: TEXT): INTEGER =
   VAR bind := GetDefn (s, symbol);
   BEGIN
     IF (bind = NIL) THEN ConfigErr (s, symbol, "not defined"); END;
@@ -422,7 +476,7 @@ PROCEDURE GetConfigInt (s: State;  symbol: TEXT): INTEGER =
     RETURN 0;
   END GetConfigInt;
 
-PROCEDURE GetConfigBool (s: State;  symbol: TEXT; default := FALSE): BOOLEAN =
+PROCEDURE GetConfigBool (s: State; symbol: TEXT; default := FALSE): BOOLEAN =
   VAR bind := GetDefn (s, symbol);
   BEGIN
     IF (bind = NIL) THEN RETURN default; END;
@@ -434,7 +488,7 @@ PROCEDURE GetConfigBool (s: State;  symbol: TEXT; default := FALSE): BOOLEAN =
     END;
   END GetConfigBool;
 
-PROCEDURE GetConfigText (s: State;  symbol: TEXT): TEXT =
+PROCEDURE GetConfigText (s: State; symbol: TEXT): TEXT =
   VAR bind := GetDefn (s, symbol);
   BEGIN
     IF (bind = NIL) THEN RETURN NIL; END;
@@ -446,7 +500,7 @@ PROCEDURE GetConfigText (s: State;  symbol: TEXT): TEXT =
     END;
   END GetConfigText;
 
-PROCEDURE GetConfigArray (s: State;  symbol: TEXT): Arg.List =
+PROCEDURE GetConfigArray (s: State; symbol: TEXT): Arg.List =
   VAR
     bind := GetDefn (s, symbol);
     args := Arg.NewList ();
@@ -471,12 +525,12 @@ PROCEDURE GetConfigArray (s: State;  symbol: TEXT): Arg.List =
     RETURN args;
   END GetConfigArray;
 
-PROCEDURE GetDefn (s: State;  symbol: TEXT): QValue.Binding =
+PROCEDURE GetDefn (s: State; symbol: TEXT): QValue.Binding =
   BEGIN
     RETURN s.machine.lookup (M3ID.Add (symbol));
   END GetDefn;
 
-PROCEDURE ConfigErr (s: State;  symbol, msg: TEXT) =
+PROCEDURE ConfigErr (s: State; symbol, msg: TEXT) =
   BEGIN
     Msg.FatalError (NIL, "Unable to use definition of \"" & symbol
                      & "\" from configuration file \"" & s.config_file
@@ -541,7 +595,7 @@ PROCEDURE InhaleLinkInfo (s: State) =
     ETimer.Pop ();
   END InhaleLinkInfo;
 
-PROCEDURE MatchLocalUnit (s: State;  uu: Mx.Unit;  imported: BOOLEAN): M3Unit.T =
+PROCEDURE MatchLocalUnit (s: State; uu: Mx.Unit; imported: BOOLEAN): M3Unit.T =
   CONST KMap = ARRAY BOOLEAN OF UK { UK.M3, UK.I3 };
   VAR unit: M3Unit.T;
   BEGIN
@@ -550,7 +604,8 @@ PROCEDURE MatchLocalUnit (s: State;  uu: Mx.Unit;  imported: BOOLEAN): M3Unit.T 
     unit := M3Unit.Get (s.units, uu.name, KMap [uu.interface]);
     IF (unit = NIL) THEN
       (* no source to match this unit (=> probably M3_BUILTIN.i3) *)
-      IF (uu.interface AND Text.Equal (M3ID.ToText (uu.name), "M3_BUILTIN")) THEN
+      IF (uu.interface AND
+          Text.Equal (M3ID.ToText (uu.name), "M3_BUILTIN")) THEN
         unit := M3Unit.Get (s.units, M3ID.Add ("RTBuiltin"), UK.PGMX);
       END;
       IF (unit = NIL) THEN
@@ -559,9 +614,11 @@ PROCEDURE MatchLocalUnit (s: State;  uu: Mx.Unit;  imported: BOOLEAN): M3Unit.T 
                               M3Loc.New (M3Loc.noPkg, M3ID.Add ("."), "."),
                               hidden := TRUE, imported := imported);
           M3Unit.Add (s.units, unit);
-          Msg.Verbose ("no source to match imported link unit ", UnitPath (unit));
+          Msg.Verbose ("no source to match imported link unit ",
+                       UnitPath (unit));
         ELSE
-          Msg.Verbose ("no source to match local link unit ", M3ID.ToText (uu.name));
+          Msg.Verbose ("no source to match local link unit ",
+                       M3ID.ToText (uu.name));
           RETURN NIL;
         END;
       END;
@@ -579,7 +636,7 @@ PROCEDURE MatchLocalUnit (s: State;  uu: Mx.Unit;  imported: BOOLEAN): M3Unit.T 
   END MatchLocalUnit;
 
 PROCEDURE DumpLinkInfo (s: State) =
-  VAR src := s.units.head;  units: Mx.UnitList := NIL;  wr: Wr.T;
+  VAR src := s.units.head; units: Mx.UnitList := NIL; wr: Wr.T;
   BEGIN
     IF NOT s.new_link_info THEN RETURN END;
     s.new_link_info := FALSE;  (* in case we die writing the info *)
@@ -605,11 +662,10 @@ PROCEDURE DumpLinkInfo (s: State) =
 (*---------------------------------------------------------- library pool ---*)
 
 PROCEDURE BuildLibraryPool (s: State) =
-  VAR src := s.units.head;  ux: Mx.UnitList;
+  VAR src := s.units.head; ux: Mx.UnitList;
   BEGIN
     WHILE (src # NIL) DO
       IF (src.imported) AND (src.kind = UK.M3LIB) THEN
-        (* Msg.Explain ("imported package ", M3ID.ToText(src.name)); *)
         ETimer.Push (M3Timers.inhale);
         Msg.Commands ("inhale ", UnitPath (src));
         ux := GetUnitLinkInfo (src, imported := TRUE);
@@ -629,7 +685,7 @@ PROCEDURE BuildLibraryPool (s: State) =
     END;
   END BuildLibraryPool;
 
-PROCEDURE AddLibraryUnit (s: State;  uu: Mx.Unit;  lib: M3Unit.T) =
+PROCEDURE AddLibraryUnit (s: State; uu: Mx.Unit;  lib: M3Unit.T) =
   CONST suffix = ARRAY BOOLEAN OF TEXT {".m3", ".i3"};
   VAR u: M3Unit.T;
   BEGIN
@@ -646,7 +702,6 @@ PROCEDURE AddLibraryUnit (s: State;  uu: Mx.Unit;  lib: M3Unit.T) =
       END;
     END;
   END AddLibraryUnit;
-
 
 (*------------------------------------------- interface -> exporter links ---*)
 
@@ -674,7 +729,7 @@ PROCEDURE FindLocalExporters (s: State) =
     END;
   END FindLocalExporters;
 
-PROCEDURE AddExportHook (s: State;  intf_name: M3ID.T;  impl: M3Unit.T) =
+PROCEDURE AddExportHook (s: State; intf_name: M3ID.T; impl: M3Unit.T) =
   VAR intf: M3Unit.T;
   BEGIN
     intf := M3Unit.Get (s.units, intf_name, UK.I3);
@@ -697,7 +752,7 @@ PROCEDURE AddExportHook (s: State;  intf_name: M3ID.T;  impl: M3Unit.T) =
     END;
   END AddExportHook;
 
-PROCEDURE AddExportGuess (s: State;  impl: M3Unit.T) =
+PROCEDURE AddExportGuess (s: State; impl: M3Unit.T) =
   (* Guess that module "M" exports interface "M". *)
   VAR intf: M3Unit.T;
   BEGIN
@@ -706,7 +761,7 @@ PROCEDURE AddExportGuess (s: State;  impl: M3Unit.T) =
       (* No such interface.  The guess must be no good. *)
     ELSIF (intf.name = s.main) THEN
       (* Ignore "EXPORTS Main".  The linker is responsible for finding and
-         explicitly initializing modules that claim to be the main program.  *)
+         explicitly initializing modules that claim to be the main program. *)
     ELSIF (intf.imported # impl.imported) THEN
       (* Nope.  We don't allow exports to cross library boundaries. *)
     ELSE
@@ -728,16 +783,16 @@ PROCEDURE BadExport (intf, impl: M3Unit.T) =
       & X0[intf.imported] & " interface (" & M3Unit.FileName (intf) & ")");
   END BadExport;
 
-PROCEDURE ResetExports (s: State;  u: M3Unit.T) =
+PROCEDURE ResetExports (s: State; u: M3Unit.T) =
   (* Forget any export information we may have for "u" because
      we're about the recompile it. *)
   VAR ex := u.exporters;
   BEGIN
     (* for interfaces, mark all the exporters "unused" *)
-    WHILE (ex # NIL) DO  ex.used := FALSE;  ex := ex.next; END;
+    WHILE (ex # NIL) DO ex.used := FALSE; ex := ex.next; END;
 
     (* for implementations, mark all the exporters "unverified" *)
-    IF (u.kind =  UK.M3) AND (u.link_info # NIL) THEN
+    IF (u.kind = UK.M3) AND (u.link_info # NIL) THEN
       WITH z = u.link_info.exported_units DO
         FOR i := z.start TO z.start + z.cnt - 1 DO
           ForgetExport (s, u.link_info.info[i], u);
@@ -746,8 +801,8 @@ PROCEDURE ResetExports (s: State;  u: M3Unit.T) =
     END;
   END ResetExports;
 
-PROCEDURE ForgetExport (s: State;  intf_name: M3ID.T;  impl: M3Unit.T) =
-  VAR intf: M3Unit.T;  ex: M3Unit.Exporter;
+PROCEDURE ForgetExport (s: State; intf_name: M3ID.T; impl: M3Unit.T) =
+  VAR intf: M3Unit.T; ex: M3Unit.Exporter;
   BEGIN
     intf := M3Unit.Get (s.units, intf_name, UK.I3);
     IF (intf # NIL) THEN
@@ -760,7 +815,7 @@ PROCEDURE ForgetExport (s: State;  intf_name: M3ID.T;  impl: M3Unit.T) =
   END ForgetExport;
 
 PROCEDURE GetExporters (intf: M3Unit.T): M3Compiler.ImplList =
-  VAR ex: M3Unit.Exporter;  xx: M3Compiler.ImplList := NIL;
+  VAR ex: M3Unit.Exporter; xx: M3Compiler.ImplList := NIL;
   BEGIN
     ex := intf.exporters;
     WHILE (ex # NIL) DO
@@ -799,7 +854,7 @@ PROCEDURE UsedBogusExportList (intf: M3Unit.T): BOOLEAN =
     RETURN FALSE;
   END UsedBogusExportList;
 
-PROCEDURE NoteExporter (s: State;  intf_name: M3ID.T;  impl: M3Unit.T) =
+PROCEDURE NoteExporter (s: State; intf_name: M3ID.T; impl: M3Unit.T) =
   VAR intf: M3Unit.T;  ex: M3Unit.Exporter;
   BEGIN
     IF (impl = NIL) OR (impl.kind # UK.M3) THEN RETURN; END;
@@ -1007,7 +1062,9 @@ PROCEDURE VisitProbe (VAR scc: SCCState;  class: INTEGER;
 
 *)
 
-TYPE SeqClosure = Thread.Closure OBJECT seq : QPromiseSeq.T; OVERRIDES apply := SeqApply END;
+TYPE SeqClosure = Thread.Closure OBJECT
+                    seq : QPromiseSeq.T;
+                  OVERRIDES apply := SeqApply END;
 
 PROCEDURE SeqApply(cl : SeqClosure) : REFANY =
   BEGIN
@@ -1050,8 +1107,52 @@ PROCEDURE ForceAllPromisesInParallel(promises : QPromiseSeq.T;
     EVAL promises.init(); (* empty promises *)
   END ForceAllPromisesInParallel;
 
+(* In record mode the quake machine's try_exec only records its command,
+   to run later in parallel, and returns 0.  So a probe of the C compiler
+   that compile_c makes once, the first time it is called, would take every
+   check as passed if that first call came from a recorded back end, and
+   would run its own commands later, alongside the compiles that depend on
+   its answer.  The config procs that compile_c calls for this are
+   configure_c_compiler (which may set SYSTEM_CC) and check_c_semantics
+   (Unix.common: which of m3back_c_semantics SYSTEM_CC accepts).  Before the
+   first C compile is recorded, call them, in compile_c's order, with the
+   machine not recording, so that the probes run now; both do their work
+   once, and compile_c's own calls of them then do nothing.  A config that
+   lacks either proc is not affected.  Neither a serial back end nor a
+   parallel one that compiles no C comes here. *)
+PROCEDURE PrepareCCompiler (s: State) =
+  BEGIN
+    IF s.cc_prepared THEN RETURN; END;
+    s.cc_prepared := TRUE;
+    CallHook (s, "configure_c_compiler");
+    CallHook (s, "check_c_semantics");
+  END PrepareCCompiler;
+
+(* Call the config's procedure "name", without arguments or result, if it
+   defines one. *)
+PROCEDURE CallHook (s: State;  name: TEXT) =
+  VAR b := GetDefn (s, name);  sav: BOOLEAN;
+  BEGIN
+    IF b = NIL THEN RETURN; END;
+    TRY
+      sav := s.machine.exec_echo (Msg.level >= Msg.Level.Commands);
+      s.machine.start_call (b.value);
+      s.machine.call_proc (0, FALSE);
+      EVAL s.machine.exec_echo (sav);
+    EXCEPT
+    | Quake.Error (msg) =>
+        Msg.Out (msg, Wr.EOL);
+        Msg.FatalError (NIL, "procedure \"", name,
+                        "\" defined in \"" & s.config_file, "\" failed.");
+    | Thread.Alerted =>
+        Msg.FatalError (NIL, "interrupted while calling \"", name,
+                        "\" defined in \"" & s.config_file, "\"");
+    END;
+  END CallHook;
+
 PROCEDURE CompileEverything (s: State;  schedule: SourceList) =
   VAR u: M3Unit.T;
+      backend : TEXT;
   BEGIN
     s.link_base := Mx.NewSet ();
     u := M3Unit.Get (s.units, M3ID.Add (Mx.BuiltinUnitName), UK.Unknown);
@@ -1068,9 +1169,25 @@ PROCEDURE CompileEverything (s: State;  schedule: SourceList) =
 
       s.machine.promises.addhi(NEW(QPromise.Empty));
     END;
+    IF s.compile_only THEN
+      FlushPending (s);
+      RETURN;
+    END;
 
     IF s.parallelback > 1 THEN
-      Msg.Explain ("****  PARALLEL BACK-END BUILD, M3_PARALLEL_BACK = ", Fmt.Int(s.parallelback))
+      IF s.m3backend_mode IN Target.BackendStAloneLlvmSet THEN
+        backend := "(LLVM)";
+      ELSIF s.m3backend_mode IN Target.BackendIntegratedSet THEN
+        backend := "(Integrated)";
+      ELSIF s.m3backend_mode IN Target.BackendM3ccSet THEN
+        backend := "(GCC)";
+      ELSIF s.m3backend_mode IN Target.BackendCSet THEN
+        backend := "(C)";
+      ELSE
+        backend := "(Unknown)";
+      END;
+      Msg.Explain ("***  PARALLEL BACK-END " & backend &
+                   " BUILD, M3_PARALLEL_BACK = ", Fmt.Int(s.parallelback))
     END;
 
     ForceAllPromisesInParallel(s.machine.promises,s.parallelback);
@@ -1145,7 +1262,8 @@ PROCEDURE CompileOne (s: State;  u: M3Unit.T) =
       IF (u.link_info.interface) THEN
         Merge (s, u);
       ELSE (* defer this guy as long as possible *)
-        s.pending_impls := NEW (M3Unit.TList, head := u, tail := s.pending_impls);
+        s.pending_impls := NEW (M3Unit.TList, head := u,
+                                tail := s.pending_impls);
       END;
     ELSE
       BadFile ("missing source file", u);
@@ -1214,7 +1332,8 @@ PROCEDURE CompileS (s: State; u: M3Unit.T) =
       PullForBootstrap (u);
       EVAL Utils.NoteModification (u.object);
     ELSIF (u.kind = UK.S) THEN
-      EVAL RunCC (s, UnitPath (u), u.object, u.debug, u.optimize, s.include_path_empty);
+      EVAL RunCC (s, UnitPath (u), u.object, u.debug, u.optimize,
+                  s.include_path_empty);
       Utils.NoteNewFile (u.object);
     ELSE (* UK.IS or UK.MS *)
       EVAL RunAsm (s, UnitPath (u), u.object);
@@ -1240,7 +1359,8 @@ PROCEDURE CompileC (s: State; u: M3Unit.T) =
         Utils.NoteNewFile (u.object);
 *) 
       ELSE
-        EVAL RunCC (s, UnitPath (u), u.object, u.debug, u.optimize, s.include_path);
+        EVAL RunCC (s, UnitPath (u), u.object, u.debug, u.optimize,
+                    s.include_path);
         Utils.NoteNewFile (u.object);
       END; 
     END;
@@ -1483,8 +1603,11 @@ PROCEDURE Temps_Remove (VAR temps: Temps_t; s: State) =
       IF s.delayBackend THEN
         s.machine.promises.addhi(NEW(RemovePromise, nam := name));
       ELSE
-        Utils.Remove (name);
-      END;
+        (* Preserve longer for compile_c that defers to lib/link-time. *)
+        (* Utils.Remove (name); *)
+        (*s.machine.promises.addhi(NEW(RemovePromise, nam := name));*)
+        (* Msg.Explain ("defer rm " & name) *)
+     END;
     END;
   END Temps_Remove;
 
@@ -1644,36 +1767,46 @@ PROCEDURE PushOneM3 (s: State;  u: M3Unit.T): BOOLEAN =
     IF NOT ok THEN 
       Msg.Error (NIL, "m3front failed compiling: ", UnitPath (u));
     ELSE (* Front succeeded. *) 
-      IF s.delayBackend THEN (* parallel/delayed version of back-end code *)
-        s.machine.record(TRUE);
-      END;
-      TRY
-        IF ok AND DoRunM3cc THEN
-          ok := RunM3Back (s, cm3IRName, codeGenOutName, u.debug, u.optimize);
-        END; 
-        IF ok AND DoRunM3llvm THEN
-          ok := RunM3Llvm (s, cm3IRName, llvmIRName, u.debug, u.optimize);
-        END; 
-        IF ok AND DoRunLlc THEN
-          IF u.optimize THEN
-            EVAL RunLlvmOpt(s, llvmIRName, llvmIROptName);
-            llvmIRName := llvmIROptName;
+      IF NOT s.compile_only THEN
+        IF s.delayBackend THEN (* parallel/delayed version of back-end code *)
+          IF DoRunC THEN PrepareCCompiler (s) END;
+          s.machine.record(TRUE);
+        END;
+        TRY
+          IF ok AND DoRunM3cc THEN
+            ok := RunM3Back (s, cm3IRName, codeGenOutName, u.debug, u.optimize);
+          END; 
+          IF ok AND DoRunM3llvm THEN
+            ok := RunM3Llvm (s, cm3IRName, llvmIRName, u.debug, u.optimize);
+          END; 
+          IF ok AND DoRunLlc THEN
+            IF u.optimize THEN
+              EVAL RunLlvmOpt(s, llvmIRName, llvmIROptName);
+              llvmIRName := llvmIROptName;
+            END;
+            ok := RunLlcBack 
+                   (s, llvmIRName, codeGenOutName, u.debug, u.optimize, 
+                    Asm := DoWriteAsm);
+          END; 
+          IF ok AND DoRunC THEN 
+            (* u.debug / u.optimize, not TRUE / FALSE.  Every other back
+               end on this path passes the unit's own flags, as do the
+               other two RunCC call sites; only this one hardcoded them,
+               so m3_optimize in an m3makefile and -O on the command line
+               were silently ignored by the C back end and every build
+               was unoptimized with debug forced on. *)
+            ok := RunCC (s, CCodeName, u.object, u.debug, u.optimize,
+                         s.include_path_empty);
           END;
-          ok := RunLlcBack 
-                 (s, llvmIRName, codeGenOutName, u.debug, u.optimize, 
-                  Asm := DoWriteAsm);
-        END; 
-        IF ok AND DoRunC THEN 
-          ok := RunCC (s, CCodeName, u.object, TRUE, FALSE, s.include_path_empty);
+          IF ok AND DoRunAsm THEN 
+            ok := RunAsm (s, asmName, u.object);
+          END;
+        FINALLY
+          IF s.delayBackend THEN
+            s.machine.record(FALSE);
+          END;
+          need_merge := TRUE;
         END;
-        IF ok AND DoRunAsm THEN 
-          ok := RunAsm (s, asmName, u.object);
-        END;
-      FINALLY
-        IF s.delayBackend THEN
-          s.machine.record(FALSE);
-        END;
-        need_merge := TRUE;
       END;
     END;
 
@@ -1773,6 +1906,13 @@ PROCEDURE M3isStale (s: State;  u: M3Unit.T): BOOLEAN =
       RETURN TRUE;
     END;
 
+    (* check the interfaces I export: their declarations are in my scope *)
+    IF ExportsChanged (s, u) THEN
+      ExplainF ("exported interface changed -> compiling ", u);
+      ETimer.Pop ();
+      RETURN TRUE;
+    END;
+
     (* finally, add my self to the set *)
     DebugF ("merging initial link info for ", u);
     IF NOT MergeUnit (s, u.link_info, optional := TRUE) THEN
@@ -1816,10 +1956,6 @@ PROCEDURE CheckImports (s: State;  u: Mx.Unit) =
   BEGIN
     CheckImp (s, u, u.imported_units,  UK.I3);
     CheckImp (s, u, u.exported_units,  UK.I3);
-    (****  not needed with the new sort order...
-    CheckImp (s, u, u.used_interfaces, UK.I3);
-    CheckImp (s, u, u.used_modules,    UK.M3);
-    ****)
   END CheckImports;
 
 PROCEDURE CheckImp (s: State;  u: Mx.Unit;  READONLY z: Mx.InfoList;  kind: UK) =
@@ -1850,6 +1986,49 @@ PROCEDURE NewGenerics (s: State;  u: M3Unit.T): BOOLEAN =
     END;
     RETURN FALSE;
   END NewGenerics;
+
+PROCEDURE ExportsChanged (s: State;  u: M3Unit.T): BOOLEAN =
+  (* TRUE if the source of an interface that "u" exports, or of a generic
+     interface it instantiates, is newer than "u"'s object.  The
+     declarations of an exported interface are in "u"'s scope, so a new one
+     can change what "u" means: a procedure "u" defines privately becomes
+     the interface's implementation, and a variable or constant "u"
+     declares becomes an error, as a clean build reports.  Merging "u"'s
+     link info finds neither: "u" recorded no stamp for a name its
+     interface did not declare when "u" was compiled.  (Issue #1560.)
+
+     The interface's source, not its object, is compared: an interface is
+     also recompiled when its list of exporters turns out wrong ("new
+     exporters"), with no change to its declarations.  As in
+     "ObjectIsStale", files of the same second are taken to be in order. *)
+  VAR
+    uu       := u.link_info;
+    obj_time := Utils.LocalModTime (u.object);
+    intf     : M3Unit.T;
+  BEGIN
+    IF (uu.interface) THEN RETURN FALSE END;
+    WITH z = uu.exported_units DO
+      FOR i := z.start TO z.start + z.cnt - 1 DO
+        intf := M3Unit.Get (s.units, uu.info[i], UK.I3);
+        IF (intf # NIL) AND (NOT intf.imported) THEN
+          IF (obj_time < Utils.ModificationTime (UnitPath (intf))) THEN
+            RETURN TRUE;
+          END;
+          IF (intf.link_info # NIL) THEN
+            WITH ii = intf.link_info, g = ii.imported_generics DO
+              FOR j := g.start TO g.start + g.cnt - 1 DO
+                IF (obj_time < FindGeneric (s, M3ID.ToText (ii.info[j]),
+                                            interface := TRUE)) THEN
+                  RETURN TRUE;
+                END;
+              END;
+            END;
+          END;
+        END;
+      END;
+    END;
+    RETURN FALSE;
+  END ExportsChanged;
 
 PROCEDURE FindGeneric (s: State;  name: TEXT;  interface: BOOLEAN): INTEGER =
   CONST Map = ARRAY BOOLEAN OF UK { UK.MG, UK.IG };
@@ -2505,6 +2684,19 @@ CONST
   M3Main = "_m3main";
 VAR M3MainId: M3ID.T; (* CONST after init. *)
 
+(* Is the generated main compiled with debugger information?  As the
+   program's own units are: -g0 turns it off for them, and so for the main
+   too.  If any of them has it, so does the main. *)
+PROCEDURE MainDebug (s: State): BOOLEAN =
+  VAR u := s.units.head;
+  BEGIN
+    WHILE u # NIL DO
+      IF NOT u.imported AND u.debug THEN RETURN TRUE END;
+      u := u.next;
+    END;
+    RETURN FALSE;
+  END MainDebug;
+
 PROCEDURE GenerateCMain (s: State;  Main_O: TEXT) =
   VAR
     Main_CPP := M3Path.Join (NIL, M3Main, UK.CPP);
@@ -2532,7 +2724,7 @@ PROCEDURE GenerateCMain (s: State;  Main_O: TEXT) =
     MxGen.GenerateMain (s.link_base, wr, NIL, Msg.level >= Msg.Level.Debug,
                         (* Use of target_oskind needs work:
                            NT386GNU can generate Windowed apps. *)
-                        s.gui AND (s.target_oskind = M3Path.OSKind.Win32),
+                        s.gui AND IsWindows (s),
                         s.lazy_init);
     Utils.CloseWriter (wr, init_code);
     ETimer.Pop ();
@@ -2546,7 +2738,8 @@ PROCEDURE GenerateCMain (s: State;  Main_O: TEXT) =
         Utils.Remove (Main_XX);
       END;
       Msg.Debug ("compiling ", Main_CPP, " ...", Wr.EOL);
-      EVAL RunCC (s, Main_CPP, Main_O, debug := TRUE, optimize := FALSE, include_path := s.include_path_empty);
+      EVAL RunCC (s, Main_CPP, Main_O, debug := MainDebug (s), optimize := FALSE,
+                   include_path := s.include_path_empty);
       IF (s.compile_failed) THEN
         Msg.FatalError (NIL, "cc ", Main_CPP, " failed!!");
       END;
@@ -2618,9 +2811,9 @@ PROCEDURE GenerateCGMain (s: State;  Main_O: TEXT) =
           END;
           Msg.Debug ("compiling ", Main_MC, " ...", Wr.EOL);
           IF mode = Mode_t.ExternalObject THEN
-            EVAL RunM3Back (s, Main_MC, Main_O, debug := TRUE, optimize := FALSE);
+            EVAL RunM3Back (s, Main_MC, Main_O, debug := MainDebug (s), optimize := FALSE);
           ELSE
-            IF  RunM3Back (s, Main_MC, Main_MS, debug := TRUE, optimize := FALSE)
+            IF  RunM3Back (s, Main_MC, Main_MS, debug := MainDebug (s), optimize := FALSE)
             AND RunAsm (s, Main_MS, Main_O) THEN
             END;
             IF (NOT s.keep_files) THEN Utils.Remove (Main_MS); END;
@@ -2651,7 +2844,7 @@ PROCEDURE GenCGMain (s: State;  object: TEXT) =
     END;
     IF cg # NIL THEN
       MxGen.GenerateMain (s.link_base, NIL, cg, Msg.level >= Msg.Level.Debug,
-                          s.gui AND (s.target_oskind = M3Path.OSKind.Win32),
+                          s.gui AND IsWindows (s),
                           s.lazy_init);
       M3Backend.Close(cg);
     ELSE
@@ -2661,7 +2854,8 @@ PROCEDURE GenCGMain (s: State;  object: TEXT) =
     Utils.CloseWriter (wr, object);
     ETimer.Pop ();
   END GenCGMain;
-(*------------------------------------------------ compilations and links ---*)
+
+(*------------------------------------------------ libraries and links ---*)
 
 PROCEDURE BuildCProgram (s: State;  shared: BOOLEAN) =
   VAR
@@ -2719,7 +2913,6 @@ PROCEDURE BuildCProgram (s: State;  shared: BOOLEAN) =
       END;
     ETimer.Pop ();
   END BuildCProgram;
-
 
 PROCEDURE BuildProgram (s: State;  shared: BOOLEAN) =
   CONST Desc_file = ".M3LINK";
@@ -2830,64 +3023,6 @@ PROCEDURE GetObjects (s: State;  result_time: INTEGER;
     RETURN objs;
   END GetObjects;
 
-(* Original: 
-PROCEDURE GetLibraries (s: State;  result_time: INTEGER;
-                         VAR valid: BOOLEAN;  verb, result: TEXT;
-                         use_links: BOOLEAN; shared: BOOLEAN): Arg.List =
-  VAR
-    u := s.units.head;
-    libs := Arg.NewList ();
-    lib_file : TEXT;
-    lib_link : TEXT;
-    lib_path := NEW (IntRefTbl.Default).init();
-    link_dir : TEXT := NIL;
-  BEGIN
-    (* NOTE: we build the m3 library list in reverse order since
-       they're discovered in bottom-up order and Unix linkers prefer
-       them in top-down order... *)
-     WHILE (u # NIL) DO
-      IF (u.imported AND u.kind = UK.M3LIB) OR (u.kind = UK.LIB) THEN
-        lib_file := UnitPath (u);
-        IF valid AND (Utils.ModificationTime (lib_file) > result_time) THEN
-          IF (verb # NIL) THEN
-            Msg.Explain ("new \"",lib_file,"\" -> ", verb & result);
-          END;
-          valid := FALSE;
-        END;
-        IF use_links THEN
-          IF link_dir = NIL THEN
-            link_dir := result & ".libs";
-            IF NOT M3File.IsDirectory (link_dir) THEN
-              Dirs.MkDir (link_dir);
-            END;
-          END;
-          IF (u.loc.path # NIL) THEN
-            lib_link := M3Path.New (link_dir, M3Unit.FileName (u));
-            Utils.SymbolicLinkFile (lib_file, lib_link);
-          END;
-          Arg.Prepend (libs, "-l" & M3ID.ToText (u.name));
-        ELSIF (NOT shared OR s.keep_resolved) THEN
-          Arg.Prepend (libs, lib_file);
-        ELSE
-          Arg.Prepend (libs, "-l" & M3ID.ToText (u.name));
-          IF (u.loc.path # NIL)
-            AND NOT lib_path.put (M3ID.Add (u.loc.path), NIL) THEN
-            Arg.Prepend (libs, "-L" & u.loc.path);
-            IF (s.Rpath_flag # NIL) AND (Text.Length (s.Rpath_flag) > 0) THEN
-              (* For shared libs, augment the run-time library search path. *)
-              Arg.Prepend (libs, s.Rpath_flag & u.loc.path)
-            END;
-          END;
-        END;
-      END;
-      u := u.next;
-    END;
-    IF link_dir # NIL THEN Arg.Prepend (libs, "-L" & link_dir); END;
-    Arg.AppendL (libs, s.sys_libs);
-    RETURN libs;
-  END GetLibraries;
-*) 
-
 PROCEDURE GetLibraries (s: State;  result_time: INTEGER;
                          VAR valid: BOOLEAN;  verb, result: TEXT;
                          use_links: BOOLEAN; shared: BOOLEAN): Arg.List =
@@ -2960,7 +3095,7 @@ PROCEDURE WriteProgramDesc (s: State;  desc_file, main_o: TEXT) =
   PROCEDURE Emit (wr: Wr.T) RAISES {Wr.Failure, Thread.Alerted} =
     BEGIN
       (* Use of target_oskind needs work. *)
-      IF (s.target_oskind = M3Path.OSKind.Win32) THEN
+      IF IsWindows (s) THEN
         Wr.PutText (wr, "-out:");
         Wr.PutText (wr, s.result_name);
         Wr.PutText (wr, ".exe");
@@ -3044,7 +3179,7 @@ PROCEDURE BuildBootProgram (s: State) =
       MxGen.GenerateMain (s.link_base, wr, NIL, Msg.level >=Msg.Level.Debug,
                           (* Use of target_oskind needs work:
                              NT386GNU can generate Windowed apps. *)
-                          s.gui AND (s.target_oskind = M3Path.OSKind.Win32),
+                          s.gui AND IsWindows (s),
                           s.lazy_init);
     END EmitMain;
 
@@ -3161,7 +3296,7 @@ PROCEDURE BuildLibrary (s: State;  shared: BOOLEAN) =
     Msg.Debug ("building the library...", Wr.EOL);
     Utils.Remove (lib_file);
 
-    IF (s.target_oskind = M3Path.OSKind.Win32) THEN
+    IF IsWindows (s) THEN
       GenLibDef (name.base);
     END;
 

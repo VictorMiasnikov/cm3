@@ -1,4 +1,3 @@
----
 name: AMD64_MINGW
 
 on:
@@ -9,18 +8,23 @@ on:
         required: false
         type: string
       release:
-        default: https://github.com/VictorMiasnikov/cm3/releases/download/d5.11.9-ZZYYXX-20240328_15-35
+        default: https://github.com/VictorMiasnikov/cm3/releases/download/d5.12.3-ZZYYXX-20261107
         required: false
         type: string
       bootstrap:
-        default: cm3-boot-AMD64_NT-None.7z
+        default: cm3-boot-AMD64_NT-d5.12.3-ZZYYXX-20261107.7z
         required: false
         type: string
 
 jobs:
   build:
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 35
+    timeout-minutes: 75
+
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [c]
 
     defaults:
       run:
@@ -33,39 +37,76 @@ jobs:
     - name: Install command-line tools
       uses: msys2/setup-msys2@v2
       with:
-        msystem: mingw64
+        msystem: ucrt64
         install: >-
-          mingw-w64-x86_64-cmake
-          mingw-w64-x86_64-ninja
-          mingw-w64-x86_64-toolchain
+          mingw-w64-ucrt-x86_64-clang
+          mingw-w64-ucrt-x86_64-cmake
+          mingw-w64-ucrt-x86_64-ninja
+          mingw-w64-ucrt-x86_64-toolchain
           p7zip
-          wget
 
     - name: Define install location
       run: |
-        echo CM3_INSTALL="$(pwd)/../install/cm3" >> $GITHUB_ENV
+        WIN_PARENT=$(cygpath -m "$(dirname "$PWD")")
+        echo "CM3_INSTALL=${WIN_PARENT}/install/cm3" >> $GITHUB_ENV
+        echo "CM3_INSTALL_MSYS=$(dirname "$PWD")/install/cm3" >> $GITHUB_ENV
 
     - name: Install bootstrap release
       env:
-        CMAKE_LIBRARY_PATH: /mingw64/x86_64-w64-mingw32/lib
+        CMAKE_LIBRARY_PATH: /ucrt64/x86_64-w64-mingw32/lib
       run: |
         mkdir ../build ../install
         cd ../install
-        wget --quiet "${{ inputs.release }}/${{ inputs.bootstrap }}"
+        curl -fLO "${{ inputs.release }}/${{ inputs.bootstrap }}"
         7z x -o.. "${{ inputs.bootstrap }}"
-        cmake -S ../bootstrap -B ../build -G Ninja -DCMAKE_INSTALL_PREFIX="${CM3_INSTALL}" -DCMAKE_LIBRARY_PATH="${CMAKE_LIBRARY_PATH}"
+        cmake -S ../bootstrap -B ../build -G Ninja -DCMAKE_INSTALL_PREFIX="${{ env.CM3_INSTALL_MSYS }}" -DCMAKE_LIBRARY_PATH="${CMAKE_LIBRARY_PATH}"
         cmake --build ../build
         cmake --install ../build
 
-    - name: Fetch sources
-      uses: actions/checkout@v2
+        echo "${{ env.CM3_INSTALL_MSYS }}/bin" >> $GITHUB_PATH
 
-    - name: Build all the things
+    - name: Fetch sources
+      uses: actions/checkout@v7
+
+    - name: Build everything
       run: |
-        python3 scripts/concierge.py full-upgrade headless -m3gdb -caltech-other -caltech-parser -m3-scheme
+        python3 scripts/concierge.py full-upgrade all -m3gdb -caltech-other -caltech-parser -m3-scheme
+
+    - name: Package build artifacts
+      continue-on-error: true
+      run: |
+        ARCHIVE_NAME="cm3-${{ env.CM3_TARGET }}.7z"
+        echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> $GITHUB_ENV
+        echo "Creating archive $ARCHIVE_NAME from ${CM3_INSTALL_MSYS}..."
+        cd "${CM3_INSTALL_MSYS}"
+        7z a -t7z "${GITHUB_WORKSPACE}/${ARCHIVE_NAME}" .
+
+    - name: Upload build artifacts
+      continue-on-error: true
+      uses: actions/upload-artifact@v6
+      with:
+        name: cm3-build-${{ env.CM3_TARGET }}
+        path: ${{ github.workspace }}/${{ env.ARCHIVE_NAME }}
+        if-no-files-found: error
+        retention-days: 77
 
     - name: Run compiler validation suite
       continue-on-error: true
       run: |
-        cm3 -DHTML
+        export PATH="${CM3_INSTALL_MSYS}/bin:${PATH}"
+        python3 ../../scripts/m3tests-shard.py
       working-directory: m3-sys/m3tests
+
+    - name: Generate test report
+      uses: dorny/test-reporter@v3
+      with:
+        name: ${{ format('m3tests ({0}, {1})', env.CM3_TARGET, matrix.backend) }}
+        fail-on-error: false
+        max-annotations: 49
+        path: m3-sys/m3tests/m3tests-results.xml
+        reporter: java-junit
+
+    - name: Check m3tests against known failures
+      if: ${{ !cancelled() }}
+      run: |
+        python3 m3-sys/m3tests/check-results.py m3-sys/m3tests/m3tests-results.xml "m3-sys/m3tests/known-failures/${CM3_TARGET}-c"

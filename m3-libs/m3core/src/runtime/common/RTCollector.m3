@@ -209,7 +209,9 @@ END DisableVM;
    the first page available in desc, and it must be in [p0 ..  p1) if there
    are allocated pages. *)
 
-VAR desc: UNTRACED REF ARRAY OF BITS 8 FOR [-1..1];
+TYPE DescArray = UNTRACED REF ARRAY OF BITS 8 FOR [-1..1];
+
+VAR desc: DescArray;
     (* < 0 => unallocated
        = 0 => first page in a block
        > 0 => continued page in a block *)
@@ -757,6 +759,11 @@ VAR
 
 PROCEDURE CollectSomeInStateZero () =
   BEGIN
+    (* Build the map of the globals before stopping the other threads:
+       building it calls calloc and free, and a thread stopped inside
+       malloc holds malloc's lock, so doing it after would deadlock (p006,
+       intermittently, on the first collection). *)
+    RTHeapMap.PrepareGlobals ();
     RTThread.SuspendOthers ();
 
     <* ASSERT disableCount + disableMotionCount = 0 *>
@@ -859,6 +866,7 @@ PROCEDURE CollectSomeInStateZero () =
        generation. *)
 
     mover := NEW (Mover);  (* get one in the new space *)
+    blockChecker := NEW (BlockChecker);
 
     (* VAR/READONLY and WITH allow programmers to generate interior pointers
        to heap objects that are not true traced references.  These interior
@@ -2253,6 +2261,58 @@ PROCEDURE CheckLoadTracedRef (ref: REFANY) =
     END;
   END CheckLoadTracedRef;
 
+PROCEDURE CheckLoadTracedBlock (dst, map: ADDRESS;  n, stride: INTEGER) =
+  (* A block copy (of a record or array) has just stored traced references
+     at 'dst' that it loaded from a global, heap or indirect location.  Give
+     each of them the read barrier, as CheckLoadTracedRef does for a single
+     reference: scan each gray target to make it black, so that a thread's
+     frame never refers to a gray object.
+
+     The barrier follows the copy, as a reference's barrier follows its
+     load: a flip between the two finds the copied references in a frame
+     or object that the thread holds, and so blackens their targets.  For
+     the same reason a stale read of collectorState as Zero is harmless:
+     any flip after the copy has blackened them. *)
+  BEGIN
+    IF collectorState = CollectorState.Zero THEN RETURN END;
+    IF (dst = NIL) OR (map = NIL) OR (n <= 0) THEN RETURN END;
+    TRY
+      RTOS.LockHeap();
+      (* With the heap locked, collectorOn means this thread is the
+         collector, which needs no barrier. *)
+      IF collectorOn THEN RETURN END;
+      FOR i := 0 TO n - 1 DO
+        RTHeapMap.WalkMap (dst + i * stride, map, blockChecker);
+      END;
+    FINALLY
+      RTOS.UnlockHeap();
+    END;
+  END CheckLoadTracedBlock;
+
+TYPE BlockChecker = RTHeapMap.Visitor OBJECT OVERRIDES apply := CheckBlockRef END;
+
+VAR blockChecker: BlockChecker := NIL;
+(* LL >= RTOS.LockHeap.  Allocated at each flip, with mover: a collection
+   in progress means there is one. *)
+
+PROCEDURE CheckBlockRef (<*UNUSED*> self: BlockChecker;  cp: ADDRESS) =
+  (* LL >= RTOS.LockHeap *)
+  VAR ref := LOOPHOLE (cp, UNTRACED REF ADDRESS)^;  p: Word.T;
+  BEGIN
+    IF ref = NIL THEN RETURN END;
+    IF Word.And (LOOPHOLE (ref, Word.T), 1) # 0 THEN RETURN END;
+    WITH h = HeaderOf (LOOPHOLE (ref, RefReferent)) DO
+      IF GetTypecode (h) = RT0.TextLitTypecode THEN RETURN END;
+      IF NOT Gray (h) THEN RETURN END;
+      p := Word.RightShift (LOOPHOLE (ref, Word.T), LogBytesPerPage);
+      WITH page = PageToRef (p) DO
+        CollectorOn();
+        CleanBetween (h, h + ADRSIZE (Header), page.desc.clean);
+        CollectorOff();
+      END;
+    END;
+  END CheckBlockRef;
+
 PROCEDURE CheckStoreTraced (dst: REFANY) =
   (* Store some reference into a target object 'dst'.
      The fast-path inline guard for this operation has already noticed that the
@@ -2587,12 +2647,49 @@ CONST
   MB = 16_100000;
   MinNewFactor = 0.2;			 (* grow the heap by at least 20% *)
 
-  InitialPages = 4;			 (* 4 * 64K = 256K *)
-  MinNewPages  = 4;			 (* 4 * 64K = 256K *)
+  (* In bytes, so that a change of page size does not change them. *)
+  InitialBytes = 16_40000;		 (* 256K *)
+  MinNewBytes  = 16_40000;		 (* 256K *)
+  InitialPages = MAX(1, InitialBytes DIV BytesPerPage);
+  MinNewPages  = MAX(1, MinNewBytes DIV BytesPerPage);
 
 VAR
   heap_stats := FALSE;
   total_heap := 0;
+
+(* NewDesc allocates a side array of "n" entries straight from the OS,
+   bypassing the C heap.  GrowHeap can run while the other threads are
+   suspended: copying survivors in CollectSomeInStateZero can call
+   AllocCopy -> FindFreePages -> GrowHeap.  A suspended thread may hold
+   the C heap lock, so calloc or free here would deadlock the collector
+   (seen on I386_NT: a worker stopped inside free() under system(), the
+   collector blocked in calloc from GrowHeap).
+
+   The memory is laid out as an untraced open array: a dope vector
+   {elements, count} followed by the elements.  FreeDesc returns a
+   superseded array to the OS, also without the C heap. *)
+
+TYPE
+  DescDope = RECORD
+    elts: ADDRESS;
+    n   : INTEGER;
+  END;
+
+PROCEDURE NewDesc (n: CARDINAL): DescArray =
+  VAR mem := RTOS.GetMemory(BYTESIZE(DescDope) + n);
+  BEGIN
+    IF mem = NIL OR mem = LOOPHOLE(-1, ADDRESS) THEN RETURN NIL; END;
+    WITH dope = LOOPHOLE(mem, UNTRACED REF DescDope) DO
+      dope.elts := mem + ADRSIZE(DescDope);
+      dope.n := n;
+    END;
+    RETURN LOOPHOLE(mem, DescArray);
+  END NewDesc;
+
+PROCEDURE FreeDesc (d: DescArray) =
+  BEGIN
+    RTOS.FreeMemory(LOOPHOLE(d, ADDRESS), BYTESIZE(DescDope) + NUMBER(d^));
+  END FreeDesc;
 
 PROCEDURE GrowHeap (pp: INTEGER): BOOLEAN =
   VAR
@@ -2670,8 +2767,8 @@ PROCEDURE GrowHeap (pp: INTEGER): BOOLEAN =
     (* extend the side arrays if necessary *)
     newSideSpan := newP1 - newP0;
     IF desc = NIL OR newSideSpan # NUMBER(desc^) THEN
-      WITH newDesc = NEW(UNTRACED REF ARRAY OF BITS 8 FOR [-1..1],
-                         newSideSpan) DO
+      WITH newDesc = NewDesc(newSideSpan) DO
+        IF newDesc = NIL THEN RETURN FALSE; END;
         IF desc # NIL THEN
           FOR i := FIRST(desc^) TO LAST(desc^) DO
             newDesc[i + p0 - newP0] := desc[i];
@@ -2682,7 +2779,7 @@ PROCEDURE GrowHeap (pp: INTEGER): BOOLEAN =
           FOR i := lastNewPage + 1 TO p0 - 1 DO
             newDesc[i - newP0] := -1;	 (* Space.Unallocated *)
           END;
-          DISPOSE(desc);
+          FreeDesc(desc);
         END;
         desc := newDesc;
       END;

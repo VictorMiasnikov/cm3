@@ -58,7 +58,7 @@ VAR
   n_frames             : INTEGER  := 0;
   save_depth           : INTEGER  := 0;
   tos                  : INTEGER  := 0;
-  stack_of_Marker_m3   : ARRAY [0..50] OF Frame;
+  stack   : ARRAY [0..50] OF Frame;
 
 (*---------------------------------------------------------- marker stack ---*)
 
@@ -66,7 +66,7 @@ PROCEDURE SaveFrame () =
   VAR p := NEW (FramePtr);
   BEGIN
     <*ASSERT save_depth >= 0*>
-    WITH z = stack_of_Marker_m3 [tos-1] DO
+    WITH z = stack [tos-1] DO
       z.saved := TRUE;  INC (save_depth);
       p^ := z;
       (*******
@@ -84,14 +84,14 @@ PROCEDURE SaveFrame () =
 <*INLINE*> PROCEDURE Pop () =
   BEGIN
     DEC (tos);
-    IF (stack_of_Marker_m3[tos].saved) THEN DEC (save_depth) END;
+    IF (stack[tos].saved) THEN DEC (save_depth) END;
     <*ASSERT save_depth >= 0*>
   END Pop;
 
 PROCEDURE PushFinally (l_start, l_stop, l_stopBody: CG.Label;  info: CG.Var) =
   BEGIN
     Push (Kind.zFINALLY, l_start, l_stop, info);
-    WITH z = stack_of_Marker_m3[tos - 1] DO
+    WITH z = stack[tos - 1] DO
       z.stopBody := l_stopBody
     END;
   END PushFinally;
@@ -100,7 +100,7 @@ PROCEDURE PushFinallyProc (l_start, l_stop: CG.Label;  info: CG.Var;
                            handler: CG.Proc;  h_level: INTEGER) =
   BEGIN
     Push (Kind.zFINALLYPROC, l_start, l_stop, info);
-    WITH z = stack_of_Marker_m3[tos - 1] DO
+    WITH z = stack[tos - 1] DO
       z.handler := handler;
       z.h_level := h_level;
     END;
@@ -109,8 +109,8 @@ PROCEDURE PushFinallyProc (l_start, l_stop: CG.Label;  info: CG.Var;
 PROCEDURE PopFinally (VAR(*OUT*) returnSeen, exitSeen: BOOLEAN) =
   BEGIN
     Pop ();
-    returnSeen := stack_of_Marker_m3[tos].returnSeen;
-    exitSeen   := stack_of_Marker_m3[tos].exitSeen;
+    returnSeen := stack[tos].returnSeen;
+    exitSeen   := stack[tos].exitSeen;
   END PopFinally;
 
 PROCEDURE PushLock (l_start, l_stop: CG.Label;  mutex: CG.Var) =
@@ -121,7 +121,7 @@ PROCEDURE PushLock (l_start, l_stop: CG.Label;  mutex: CG.Var) =
 PROCEDURE PushTry (l_start, l_stop, l_stopBody: CG.Label;  info: CG.Var;  ex: ESet.T) =
   BEGIN
     Push (Kind.zTRY, l_start, l_stop, info, ex);
-    WITH z = stack_of_Marker_m3[tos - 1] DO
+    WITH z = stack[tos - 1] DO
       z.stopBody := l_stopBody
     END;
   END PushTry;
@@ -129,7 +129,7 @@ PROCEDURE PushTry (l_start, l_stop, l_stopBody: CG.Label;  info: CG.Var;  ex: ES
 PROCEDURE PushTryElse (l_start, l_stop, l_stopBody: CG.Label;  info: CG.Var) =
   BEGIN
     Push (Kind.zTRYELSE, l_start, l_stop, info);
-    WITH z = stack_of_Marker_m3[tos - 1] DO
+    WITH z = stack[tos - 1] DO
       z.stopBody := l_stopBody
     END;
   END PushTryElse;
@@ -137,21 +137,25 @@ PROCEDURE PushTryElse (l_start, l_stop, l_stopBody: CG.Label;  info: CG.Var) =
 PROCEDURE PushExit (l_stop: CG.Label) =
   BEGIN
     Push (Kind.zEXIT, l_stop := l_stop);
-    WITH z = stack_of_Marker_m3[tos - 1] DO
+    WITH z = stack[tos - 1] DO
       z.stopBody := l_stop
     END;
   END PushExit;
 
-PROCEDURE PushRaises (l_start, l_stop: CG.Label;  ex: ESet.T;  info: CG.Var) =
+PROCEDURE PushRaises (l_start, l_stop: CG.Label;  ex: ESet.T;  info: CG.Var;
+                      l_stopBody: CG.Label := CG.No_label) =
   BEGIN
     Push (Kind.zRAISES, l_start, l_stop, info, ex);
+    WITH z = stack[tos - 1] DO
+      z.stopBody := l_stopBody
+    END;
   END PushRaises;
 
 PROCEDURE PushProcedure (t: Type.T; v: Variable.T; cc: CG.CallingConvention) =
   BEGIN
     <* ASSERT (t = NIL) = (v = NIL) *>
     Push (Kind.zPROC);
-    WITH z = stack_of_Marker_m3[tos - 1] DO
+    WITH z = stack[tos - 1] DO
       z.type     := t;
       z.variable := v;
       z.callConv := cc;
@@ -161,7 +165,7 @@ PROCEDURE PushProcedure (t: Type.T; v: Variable.T; cc: CG.CallingConvention) =
 PROCEDURE Push (k: Kind;  l_start, l_stop: CG.Label := CG.No_label;
                 info: CG.Var := NIL;  ex: ESet.T := NIL) =
   BEGIN
-    WITH z = stack_of_Marker_m3[tos] DO
+    WITH z = stack[tos] DO
       z.kind       := k;
       z.saved      := FALSE;
       z.outermost  := FALSE;
@@ -185,12 +189,12 @@ PROCEDURE Push (k: Kind;  l_start, l_stop: CG.Label := CG.No_label;
 
 PROCEDURE Invoked () =
   BEGIN
-    stack_of_Marker_m3[tos - 1].invokeSeen := TRUE;
+    stack[tos - 1].invokeSeen := TRUE;
   END Invoked;
 
 PROCEDURE InvokeSeen () : BOOLEAN =
   BEGIN
-    RETURN stack_of_Marker_m3[tos - 1].invokeSeen;
+    RETURN stack[tos - 1].invokeSeen;
   END InvokeSeen;
 
 (*--------------------------------------------- explicit frame operations ---*)
@@ -242,11 +246,17 @@ PROCEDURE SetLock (acquire: BOOLEAN;  var: CG.Var;  offset: INTEGER) =
 PROCEDURE CallFinallyHandler (info: CG.Var;
                               handler: CG.Proc;  h_level: INTEGER) =
   BEGIN
+    (* The handler's parameter is the activation of the exception that
+       entered the FINALLY code: none does here. *)
     IF (handler # NIL) THEN
       CG.Start_call_direct (handler, h_level, CG.Type.Void);
+      CG.Load_nil ();
+      CG.Pop_param (CG.Type.Addr);
       CG.Call_direct (handler, CG.Type.Void);
     ELSE
       CG.Start_call_indirect (CG.Type.Void, Target.DefaultCall);
+      CG.Load_nil ();
+      CG.Pop_param (CG.Type.Addr);
       CG.Load_addr (info, M3RT.EF2_frame, Target.Address.align);
       CG.Pop_static_link ();
       CG.Load_addr (info, M3RT.EF2_handler, Target.Address.align);
@@ -301,7 +311,7 @@ PROCEDURE CaptureState (frame: CG.Var;  jmpbuf: CG.Var;  handler: CG.Label) =
 PROCEDURE ExitOK (): BOOLEAN =
   BEGIN
     FOR i := tos - 1 TO 0 BY  -1 DO
-      WITH z = stack_of_Marker_m3[i] DO
+      WITH z = stack[i] DO
         IF (z.kind = Kind.zTRYELSE) THEN
           Error.Warn (1, "EXIT will be caught by TRY EXCEPT ELSE clause");
         END;
@@ -315,7 +325,7 @@ PROCEDURE ExitOK (): BOOLEAN =
 PROCEDURE ReturnOK (): BOOLEAN =
   BEGIN
     FOR i := tos - 1 TO 0 BY  -1 DO
-      WITH z = stack_of_Marker_m3[i] DO
+      WITH z = stack[i] DO
         IF (z.kind = Kind.zTRYELSE) THEN
           Error.Warn (1, "RETURN will be caught by TRY EXCEPT ELSE clause");
         END;
@@ -328,7 +338,7 @@ PROCEDURE ReturnOK (): BOOLEAN =
 PROCEDURE ReturnVar (VAR(*OUT*) t: Type.T;  VAR(*OUT*) v: Variable.T) =
   BEGIN
     FOR i := tos - 1 TO 0 BY  -1 DO
-      WITH z = stack_of_Marker_m3[i] DO
+      WITH z = stack[i] DO
         IF (z.kind = Kind.zPROC) THEN
           t := z.type;
           v := z.variable;
@@ -348,7 +358,7 @@ PROCEDURE EmitExit () =
     (* mark every frame out to the loop boundary as 'exitSeen' *)
     i := tos - 1;
     WHILE (i >= 0) DO
-      WITH z = stack_of_Marker_m3[i] DO
+      WITH z = stack[i] DO
         z.exitSeen := TRUE;
         IF (z.kind = Kind.zEXIT) OR (z.kind = Kind.zTRYELSE) THEN EXIT END;
       END;
@@ -367,7 +377,7 @@ PROCEDURE EmitExit1 () =
     (* unwind as far as possible *)
     i := tos - 1;
     WHILE (i >= 0) DO
-      WITH z = stack_of_Marker_m3[i] DO
+      WITH z = stack[i] DO
         CASE z.kind OF
         | Kind.zTRYELSE =>
             CG.Load_intt (Exit_exception);
@@ -402,7 +412,7 @@ PROCEDURE EmitExit2 () =
     (* unwind as far as possible *)
     i := tos - 1;
     WHILE (i >= 0) DO
-      WITH z = stack_of_Marker_m3[i] DO
+      WITH z = stack[i] DO
         CASE z.kind OF
         | Kind.zTRYELSE, Kind.zFINALLY =>
             PopFrame (z.info);
@@ -462,7 +472,7 @@ PROCEDURE AllocReturnTemp () =
        entire procedure. *)
         
     IF Host.direct_struct_assign THEN
-      WITH z = stack_of_Marker_m3[tos-1] DO
+      WITH z = stack[tos-1] DO
         <* ASSERT z.kind = Kind.zPROC *>
         IF ProcType.LargeResult (z.type) THEN
           EVAL Type.CheckInfo (z.type, ret_info);
@@ -487,7 +497,7 @@ PROCEDURE EmitReturn (expr: Expr.T;  fromFinally: BOOLEAN) =
     (* mark every frame out to the procedure boundary as 'returnSeen' *)
     i := tos - 1;
     WHILE (i >= 0) DO
-      WITH z = stack_of_Marker_m3[i] DO
+      WITH z = stack[i] DO
         z.returnSeen := TRUE;
         IF (z.kind = Kind.zPROC) OR (z.kind = Kind.zTRYELSE) THEN EXIT END;
       END;
@@ -500,7 +510,7 @@ PROCEDURE EmitReturn (expr: Expr.T;  fromFinally: BOOLEAN) =
          or munged by a finally handler *)
       i := tos-1;
       WHILE (i >= 0) DO
-        WITH z = stack_of_Marker_m3[i] DO
+        WITH z = stack[i] DO
           CASE z.kind OF
           | Kind.zTRYELSE =>
               Expr.Prep (expr);
@@ -519,7 +529,7 @@ PROCEDURE EmitReturn (expr: Expr.T;  fromFinally: BOOLEAN) =
       END;
 
       IF (expr # NIL) THEN
-        WITH z = stack_of_Marker_m3[i] DO
+        WITH z = stack[i] DO
           (* stuff the pending return value *)
           is_large := ProcType.LargeResult (z.type);
 
@@ -546,7 +556,7 @@ PROCEDURE EmitReturn (expr: Expr.T;  fromFinally: BOOLEAN) =
     END;
 
     IF i >= 0 THEN
-      WITH z = stack_of_Marker_m3[i] DO
+      WITH z = stack[i] DO
         IF Host.direct_struct_assign
           AND (fromFinally OR NOT simple)
           AND ProcType.LargeResult (z.type)
@@ -597,7 +607,7 @@ PROCEDURE EmitReturn1 (): INTEGER =
     (* now, unwind as far as possible *)
     i := tos - 1;
     WHILE (i >= 0) DO
-      WITH z = stack_of_Marker_m3[i] DO
+      WITH z = stack[i] DO
         CASE z.kind OF
         | Kind.zTRYELSE =>
             CG.Load_intt (Return_exception);
@@ -632,7 +642,7 @@ PROCEDURE EmitReturn2 (): INTEGER =
     (* now, unwind as far as possible *)
     i := tos - 1;
     WHILE (i >= 0) DO
-      WITH z = stack_of_Marker_m3[i] DO
+      WITH z = stack[i] DO
         CASE z.kind OF
         | Kind.zTRYELSE =>
             PopFrame (z.info);
@@ -737,7 +747,7 @@ PROCEDURE EmitExceptionTest (signature: Type.T;  need_value: BOOLEAN): CG.Val =
     i := tos - 1;
     LOOP
       IF (i < 0) THEN  RETURN value;  END;
-      WITH z = stack_of_Marker_m3[i] DO
+      WITH z = stack[i] DO
         CASE z.kind OF
         | Kind.zTRYELSE     => EXIT;
         | Kind.zFINALLYPROC => (* ignore the runtime does it *)
@@ -760,9 +770,9 @@ PROCEDURE EmitExceptionTest (signature: Type.T;  need_value: BOOLEAN): CG.Val =
     (* Dont really need this code after every call - to check if an exception
        raised. It only works with the old copy exception model.
  
-    CG.Load_addr (stack_of_Marker_m3[i].info, M3RT.EA_exception, Target.Address.align);
+    CG.Load_addr (stack[i].info, M3RT.EA_exception, Target.Address.align);
     CG.Load_nil ();
-    CG.If_compare (CG.Type.Addr, CG.Cmp.NE, stack_of_Marker_m3[i].stop, CG.Never);
+    CG.If_compare (CG.Type.Addr, CG.Cmp.NE, stack[i].stop, CG.Never);
     *)
     IF NOT need_value AND (value # NIL) THEN
       CG.Push (value);
@@ -785,6 +795,42 @@ PROCEDURE CaptureResult (result: CG.Type): CG.Val =
     END;
   END CaptureResult;
 
+PROCEDURE DeclareCatchInfo (): CG.Var =
+  BEGIN
+    RETURN CG.Declare_local (M3ID.NoID, 2 * Target.Address.size,
+                             Target.Address.align, CG.Type.Struct, 0,
+                             in_memory := TRUE, up_level := FALSE,
+                             f := CG.Never);
+  END DeclareCatchInfo;
+
+PROCEDURE CatchActivation (handler: CG.Label;
+                           READONLY catches: ARRAY OF CG.TypeUID;
+                           info: CG.Var) =
+  BEGIN
+    CG.Landing_pad (handler, catches);
+    CG.Store_addr (info);
+    CG.Load_addr (info, 0, Target.Address.align);
+    CG.Load_indirect (CG.Type.Addr, M3RT.EA_arg, Target.Address.size,
+                      Target.Address.align);
+    CG.Store_addr (info, Target.Address.size);
+  END CatchActivation;
+
+PROCEDURE PassCaught (from, to: CG.Var) =
+  BEGIN
+    CG.Load_addr (from, 0, Target.Address.align);
+    CG.Store_addr (to);
+    CG.Load_addr (from, Target.Address.size, Target.Address.align);
+    CG.Store_addr (to, Target.Address.size);
+  END PassCaught;
+
+PROCEDURE LoadCaught (info: CG.Var) =
+  BEGIN
+    CG.Load_addr (info, 0, Target.Address.align);
+    CG.Load_addr (info, Target.Address.size, Target.Address.align);
+    CG.Store_indirect (CG.Type.Addr, M3RT.EA_arg, Target.Address.size);
+    CG.Load_addr (info, 0, Target.Address.align);
+  END LoadCaught;
+
 PROCEDURE NextHandler (VAR(*OUT*) handler: CG.Label;
                        VAR(*OUT*) handler_body: CG.Label;
                        VAR(*OUT*) info: CG.Var): BOOLEAN =
@@ -796,7 +842,7 @@ PROCEDURE NextHandler (VAR(*OUT*) handler: CG.Label;
     i := tos - 1;
     LOOP
       IF (i < 0) THEN RETURN FALSE END;
-      WITH z = stack_of_Marker_m3[i] DO
+      WITH z = stack[i] DO
         CASE z.kind OF
         | Kind.zTRYELSE     => EXIT;
         | Kind.zFINALLYPROC => (* ignore the runtime does it *)
@@ -804,16 +850,18 @@ PROCEDURE NextHandler (VAR(*OUT*) handler: CG.Label;
         | Kind.zLOCK        => (* ignore *)
         | Kind.zEXIT        => (* ignore *)
         | Kind.zTRY         => EXIT;
-        | Kind.zRAISES      => (* ignore *)
+        | Kind.zRAISES      =>
+            (* a checked RAISES clause catches everything, to check it *)
+            IF z.stopBody # CG.No_label THEN EXIT END;
         | Kind.zPROC        => RETURN FALSE;  (* didn't find any handlers *)
         END;
       END;
       DEC (i);
     END;
 
-    handler_body := stack_of_Marker_m3[i].stopBody;
-    handler := stack_of_Marker_m3[i].stop;
-    info := stack_of_Marker_m3[i].info;
+    handler_body := stack[i].stopBody;
+    handler := stack[i].stop;
+    info := stack[i].info;
     RETURN TRUE;
   END NextHandler;
 
@@ -825,7 +873,7 @@ PROCEDURE Excepts() : ESet.EList =
     (* scan the frame stack getting each frames list of handled exceptions *)
     i := tos - 1;
     WHILE (i >= 0) DO
-      e := ESet.ListE(stack_of_Marker_m3[i].e_set);
+      e := ESet.ListE(stack[i].e_set);
       IF e # NIL THEN
         t := e;
         WHILE t.next # NIL DO t := t.next; END;

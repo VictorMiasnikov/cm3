@@ -30,7 +30,7 @@ commonality.
     INTEGER uid;
 };
 
-static int __cdecl m3stat_from_stat(int result, m3_stat_t* m3st, struct stat* st)
+static int m3stat_from_stat(int result, m3_stat_t* m3st, struct stat* st)
 {
     assert(result == 0 || result == -1);
     if (result == 0)
@@ -66,7 +66,6 @@ static int __cdecl m3stat_from_stat(int result, m3_stat_t* m3st, struct stat* st
 
 M3_NO_INLINE // because alloca
 int
-__cdecl
 Ustat__stat(const char* path, m3_stat_t* m3st)
 {
     int result;
@@ -77,8 +76,8 @@ Ustat__stat(const char* path, m3_stat_t* m3st)
 #ifndef _WIN32
     if (m3core_trace.s.stat)
     {
-        char* buf = (char*)alloca (256 + strlen (path));
-	int maxlen = sizeof buf;
+        int maxlen = (256 + strlen (path));
+        char* buf = (char*)alloca (maxlen);
         int len = snprintf (buf, maxlen, "stat (%s):mode:%X,%d\n", path, (unsigned)st.st_mode, result);
         write (1, buf, len);
     }
@@ -87,7 +86,6 @@ Ustat__stat(const char* path, m3_stat_t* m3st)
 }
 
 int
-__cdecl
 Ustat__lstat(const char* path, m3_stat_t* m3st)
 {
     struct stat st;
@@ -97,7 +95,6 @@ Ustat__lstat(const char* path, m3_stat_t* m3st)
 
 M3_NO_INLINE // because alloca
 int
-__cdecl
 Ustat__fstat(int fd, m3_stat_t* m3st)
 {
     int result;
@@ -108,8 +105,8 @@ Ustat__fstat(int fd, m3_stat_t* m3st)
 #ifndef _WIN32
     if (m3core_trace.s.fstat)
     {
-        char* buf = (char*)alloca (256);
-	int maxlen = sizeof buf;
+	int maxlen = 256;
+        char* buf = (char*)alloca (maxlen);
         int len = snprintf (buf, maxlen, "fstat (%d):mode:%X,%d\n", fd, (unsigned)st.st_mode, result);
         write (1, buf, len);
     }

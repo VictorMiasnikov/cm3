@@ -1,0 +1,3 @@
+# S390X_LINUX, C backend, natively on IBM's s390x runner (s390x_linux_native.yml,
+# from nightly.yml).  No known failures: p005-p007 and p442, which fail under
+# qemu-user (S390X_LINUX-c-qemu), are expected to pass on a real kernel.

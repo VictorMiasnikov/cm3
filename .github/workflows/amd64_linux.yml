@@ -9,23 +9,32 @@ on:
         required: false
         type: string
       release:
-        default: https://github.com/VictorMiasnikov/cm3/releases/download/d5.11.9-ZZYYXX-20240328_15-35
+        default: https://github.com/VictorMiasnikov/cm3/releases/download/d5.12.3-ZZYYXX-20261107
         required: false
         type: string
       bootstrap:
-        default: cm3-boot-AMD64_LINUX-None.tar.xz
+        default: cm3-boot-AMD64_LINUX-d5.12.3-ZZYYXX-20261107.tar.xz
         required: false
         type: string
 
 jobs:
   build-and-test:
+    name: build-and-test (${{ matrix.backend }}${{ matrix.optimize && format(' {0}', matrix.optimize) || '' }})
     runs-on: ${{ inputs.os }}
     timeout-minutes: 45
 
     strategy:
       fail-fast: false
       matrix:
-        backend: [c, gcc]
+        backend: [c, gcc, llvm]
+#       backend: [gcc, llvm]
+        optimize: ['']
+        # The C backend again, with the tree and the tests compiled at -O2,
+        # as a release could be (#1659): the C compiler then optimises the
+        # generated code.
+        include:
+        - backend: c
+          optimize: -O2
 
     env:
       CM3_TARGET: AMD64_LINUX
@@ -34,7 +43,10 @@ jobs:
     - name: Install prerequisites
       run: |
         sudo apt-get update --quiet
-        sudo apt-get install --quiet --assume-yes libglu1-mesa-dev ninja-build xorg-dev
+        sudo apt-get install --quiet --assume-yes libglu1-mesa-dev ninja-build xorg-dev binutils-gold libunwind-dev
+        sudo ln -sf /usr/bin/llvm-config-22 /usr/local/bin/llvm-config
+        sudo ln -sf /usr/bin/llc-22 /usr/local/bin/llc
+        sudo ln -sf /usr/bin/opt-22 /usr/local/bin/opt
 
     - name: Define install location
       run: |
@@ -50,23 +62,59 @@ jobs:
         echo "${CM3_INSTALL}/bin" >> $GITHUB_PATH
 
     - name: Fetch sources
-      uses: actions/checkout@v2
+      uses: actions/checkout@v7
 
-    - name: Build all the things
+    - name: Build everything
       run: |
-        scripts/concierge.py full-upgrade --backend "${{ matrix.backend }}" headless -m3gdb
+        cm3 -version
+        scripts/concierge.py full-upgrade --backend "${{ matrix.backend }}" -g0 ${{ matrix.optimize }} all -caltech-other -caltech-parser -m3-scheme
+        cm3 -version
+
+    # A type's UID is a 32-bit fold of its fingerprint.  Two different types
+    # with one UID stop any program that has both, but only when one is run,
+    # and no job here runs every program.
+    - name: Check that no two types share a type UID
+      if: ${{ matrix.backend == 'c' && matrix.optimize == '' }}
+      run: |
+        python3 scripts/check-type-uids.py "${CM3_INSTALL}"
+
+    # m3linker rejects a link that mixes ex_frame and ex_stack units (#1681).
+    - name: Check that a link mixing exception-handling models is rejected
+      if: ${{ matrix.backend == 'c' && matrix.optimize == '' }}
+      run: |
+        python3 scripts/ci/eh-model-mix.py
 
     - name: Run compiler validation suite
       continue-on-error: true
       run: |
-        cm3 -DHTML
+        python3 ../../scripts/m3tests-shard.py ${{ matrix.optimize && format('-DM3TESTS_OPT={0}', matrix.optimize) || '' }}
       working-directory: m3-sys/m3tests
 
     - name: Generate test report
-      uses: dorny/test-reporter@v1
+      uses: dorny/test-reporter@v3
       with:
-        name: ${{ format('m3tests ({0}, {1})', env.CM3_TARGET, matrix.backend) }}
+        name: ${{ format('m3tests ({0}, {1}{2})', env.CM3_TARGET, matrix.backend, matrix.optimize && format(' {0}', matrix.optimize) || '') }}
         fail-on-error: false
         max-annotations: 49
         path: m3-sys/m3tests/m3tests-results.xml
         reporter: java-junit
+
+    - name: Check m3tests against known failures
+      if: ${{ !cancelled() }}
+      run: |
+        python3 m3-sys/m3tests/check-results.py m3-sys/m3tests/m3tests-results.xml "m3-sys/m3tests/known-failures/${CM3_TARGET}-${{ matrix.backend }}${{ matrix.optimize }}"
+
+    - name: Package build artifacts
+      run: |
+        ARCHIVE_NAME="cm3-${{ env.CM3_TARGET }}-${{ matrix.backend }}.tar.xz"
+        echo "Creating archive $ARCHIVE_NAME from ${CM3_INSTALL}..."
+        tar -cJf "$ARCHIVE_NAME" -C "${CM3_INSTALL}" .
+        echo "ARCHIVE_NAME=$ARCHIVE_NAME" >> $GITHUB_ENV
+
+    - name: Upload build artifacts
+      uses: actions/upload-artifact@v6
+      with:
+        name: cm3-build-${{ env.CM3_TARGET }}-${{ matrix.backend }}
+        path: ${{ env.ARCHIVE_NAME }}
+        if-no-files-found: error
+        retention-days: 77

@@ -10,12 +10,14 @@ include("cm3cfg.common")
 readonly OS_TYPE      = "POSIX"           % { "WIN32" or "POSIX" }
 
 readonly NAMING_CONVENTIONS = "0"
-%                                        object files       libraries
-%  0=Unix                          =>  .o   .io    .mo       libXX.a
-%  1=Unix with a grumpy C compiler =>  .o   _i.o   _m.o      libXX.a
-%  2=Windows NT or Windows 95      =>  .obj .io    .mo       XX.lib
-%  3=C++ backend with Automake     =>  .o   .i3.io .m3.o     libXX.a
 %
+% Through 5.12.2, Unix used _i.o/_m.o and Windows .io/.mo; all targets now append the object suffix to .i3/.m3.
+%
+%                                        object files       libraries
+%  0=Unix                          =>  .o   .i3.o   .m3.o    libXX.a
+%  1=Unix with a grumpy C compiler =>  .o   .i3.o   .m3.o    libXX.a
+%  2=Windows                       =>  .obj .i3.obj .m3.obj  XX.lib
+%  3=C++ backend with Automake     =>  .o   .i3.o   .m3.o    libXX.a
 
 %------------------------------------------------ external system libraries ---
 % SYSTEM_LIBS provides a mapping from Modula-3 names for the common
@@ -33,7 +35,6 @@ if not defined ("SYSTEM_LIBS")
 SYSTEM_LIBS =
 {
     "LIBC"       : [ "-lm", "-pthread" ],
-    "QUADMATH"   : [ "-lquadmath" ],
     "LEX-YACC"   : [ "-ll" ],
     "FLEX-BISON" : [ "-lfl" ],
 % See Linux.common, FreeBSD.common, OpenBSD.common, NetBSD.common, etc.
@@ -129,8 +130,6 @@ end
 if not defined("m3llvm")
 
   proc m3llvm(source, outfile, optimize, debug) is
-  % will we ever need optimize and/or debug?
-
       local m3llvmname = "@m3llvm"
 
       local args = [ "-b" ]
@@ -141,8 +140,6 @@ if not defined("m3llvm")
 
       % add the target to the m3llvm call.
       args += "-t " & TARGET
-
-      %args += "-d" %While m3llvm is under development.
 
       return try_exec (m3llvmname, args, "-o", outfile, source )
   end % proc m3llvm
@@ -158,10 +155,6 @@ if not defined("llvmback_debug")
   llvmback_debug = ""
 end
 
-if not defined("llvmback_optimize")
-  llvmback_optimize = "-O2"
-end
-
 if not defined("llvmback_pic")
   llvmback_pic = "-relocation-model=pic"
 end
@@ -171,14 +164,12 @@ if not defined("llvm_backend")
   proc llvm_backend(source, outfile, optimize, debug, filetype) is
       local llcname = "@llc"
       local args = [ "-frame-pointer=all"]
-%llvm 8 changed option for frame pointer.
-%      local args = [ "-disable-fp-elim"]
 
       args += "--dwarf-directory=0 -filetype=" & filetype
       args += llvmback_pic
 
       if optimize
-          args += llvmback_optimize
+          args += m3back_optimize
       else
           args += "-O0"
       end
@@ -198,8 +189,9 @@ end % if not defined("llvm_backend")
 if not defined("llvm_opt")
 
   proc llvm_opt(source, outfile) is
+      local optname = "@opt"
 
-      local opt_ret = try_exec ("@opt", llvmback_optimize, source, "-o", outfile )
+      local opt_ret = try_exec (optname, m3back_optimize, source, "-o", outfile )
 
       return opt_ret
   end % proc llvm_opt
@@ -211,6 +203,63 @@ end % if not defined("llvm_opt")
 % is only called if your program or library explicitly includes C source
 % code, the system distributed by Critical Mass did not, but
 % the current system does a fair amount for much easier porting.
+
+% A stopgap for the C back end until MSIR carries the types through.
+% Modula-3 is strongly typed, and the front end knows the type of every
+% load and store, but M3CG does not pass that on: it addresses memory by
+% offset and machine type.  So M3C writes *(ADDRESS*)(base+8) for a field
+% it declared as T*, and C's type-based aliasing rules then let the C
+% compiler drop a store that the read depends on (p322: gcc -O2 deletes a
+% record copy and reads the uninitialised local).  Likewise M3CG's integer
+% and address arithmetic carries no statement of its overflow behaviour,
+% and C's operators make signed and pointer overflow undefined (p377).
+% The gcc back end turns the same C assumptions off in m3cc (parse.c:
+% flag_strict_aliasing, flag_strict_overflow, flag_wrapv).  MSIR, a typed
+% IR, gives each back end the types and the operations' semantics, so
+% they can be stated exactly (alias information from Modula-3's own types,
+% wrapping arithmetic) instead of switched off here.
+if not defined ("m3back_c_semantics")
+  m3back_c_semantics = [ "-fno-strict-aliasing", "-fwrapv", "-fno-strict-overflow" ]
+end
+
+% Keep only the flags this C compiler takes without complaint, each checked
+% together with those already kept, once, against SYSTEM_CC.  Clang before
+% 20 reads -fno-strict-overflow only when -fwrapv is absent (it is a synonym
+% there), so with both it warns that the argument is unused, and Darwin
+% compiles with -Werror.
+%
+% The probe compiles an empty file of its own, in the build directory, not
+% /dev/null: a target that includes this file can be built by a Windows cm3
+% (Emscripten), whose commands run under cmd.exe, which has no /dev/null and
+% fails every such probe.  Only the redirection depends on the host's shell.
+% The files are deleted at once.  cm3 runs the probe before the parallel
+% back end starts recording (see compile_c below), so it is never only
+% recorded.
+m3back_c_semantics_checked = FALSE
+proc check_c_semantics() is
+  if m3back_c_semantics_checked
+    return
+  end
+  m3back_c_semantics_checked = TRUE
+  local src = "_m3_c_semantics.c"
+  local obj = "_m3_c_semantics.o"
+  local quiet = ">/dev/null 2>&1"
+  if equal(HOST_OS_TYPE, "WIN32")
+    quiet = ">NUL 2>&1"
+  end
+  > src in
+    write("")
+  end
+  local ok = [ ]
+  foreach a in m3back_c_semantics
+    if equal(try_exec("@" & SYSTEM_CC, "-Werror", ok, a, "-c -x c", src, "-o", obj, quiet), 0)
+      ok += a
+    end
+    DeleteFile(obj)
+  end
+  DeleteFile(src)
+  m3back_c_semantics = ok
+end
 
 if not defined ("compile_c")
 
@@ -225,29 +274,29 @@ proc compile_c(source, object, options, optimize, debug) is
         return assemble(source, object)
     end
 
+    % The parallel back end runs compile_c in quake's record mode, where
+    % try_exec only records, so cm3 calls these two itself first, outside
+    % it (Builder.m3, PrepareCCompiler): they are part of its interface.
     configure_c_compiler()
+    check_c_semantics()
 
     local args = options
+    args += m3back_c_semantics
     if M3_PROFILING args += "-pg" end
-    if debug args += "-g" end
 
-    if not defined ("SYSTEM_CXXC")
-       SYSTEM_CXXC = SYSTEM_CC
+    % Debugger information only when asked for (m3_debug, which -g0 turns
+    % off): SYSTEM_CC carries no -g of its own.
+    if debug
+       args += "-g"
     end
 
-    local ret_code = 1
-
-    if equal(source, "_m3main.c")
-       ret_code = try_exec ("@" & SYSTEM_CXXC, args, "-c -xc++", source, "-o", object)
+    if optimize
+        args += m3back_optimize
     else
-       ret_code = try_exec ("@" & SYSTEM_CC, args, "-c", source, "-o", object)
+        args += "-O0"
     end
 
-    if not equal(ret_code, 0) and equal(source, "_m3main.c")
-        % for _m3main.c, try also as C instead of C++ for older cm3
-        % NOTE: This is gcc specific.
-        ret_code = try_exec (SYSTEM_CC, args, "-xc -c", source, "-o", object)
-    end
+    local ret_code = try_exec ("@" & SYSTEM_CC, args, "-c", source, "-o", object)
 
     % Try with -gstabs sometimes also.
     % This is required for caltech-other/newuoa.

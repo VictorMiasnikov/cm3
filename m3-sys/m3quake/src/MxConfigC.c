@@ -32,7 +32,6 @@ extern "C" {
 #endif
 
 BOOLEAN
-__cdecl
 MxConfigC__ifdef_win32(void)
 {
 #ifdef _WIN32
@@ -86,7 +85,6 @@ Concat(const char* a0,
 }
 
 const char*
-__cdecl
 MxConfigC__HOST(void)
 {
 #ifdef M3_HOST_SKIP_UNAME
@@ -103,7 +101,11 @@ MxConfigC__HOST(void)
         strcpy(name, "I386");
     else if (strcmp(name, "ARM") == 0)
         strcpy(name, "ARM32");
+#ifdef __MINGW32__
+    strcat(name, "_MINGW"); /* e.g. AMD64_MINGW: the GCC toolchain, not NT's */
+#else
     strcat(name, "_NT");
+#endif
     return _strdup(name);
 #else
     // Regarding endian:
@@ -195,7 +197,7 @@ MxConfigC__HOST(void)
     (hppa = (strstr(uname_machine, "HPPA") || strstr(uname_machine, "PARISC"))) ||
     (mips = !! strstr(uname_machine, "MIPS")) ||                                   // 32 or 64, big or little endian
     (powerpc64 = (uname64 && (strstr(uname_machine, "PPC64") || strstr(uname_machine, "POWERPC64")))) || // before plain powerpc
-    (powerpc = (strstr(uname_machine, "PPC") || strstr(uname_machine, "POWERPC"))) ||
+    (powerpc = (strstr(uname_machine, "PPC") || strstr(uname_machine, "POWERPC") || strstr(uname_machine, "POWER MACINTOSH"))) ||
     (arm64 = (uname64 && (strstr(uname_machine, "AARCH64") || strstr(uname_machine, "ARM64")))) ||
     (arm = (strstr(uname_machine, "AARCH") || strstr(uname_machine, "ARM"))) ||
     (riscv64 = (uname64 && strstr(uname_machine, "RISCV64"))) ||
@@ -252,6 +254,10 @@ MxConfigC__HOST(void)
         amd64 = TRUE;
         uname_machine = "AMD64";
     }
+    else if (arm) 
+    {
+        uname_machine = "ARM";
+    }
     else if (arm64) // aarch64 => arm64
     {
         uname_machine = "ARM64";
@@ -261,6 +267,11 @@ MxConfigC__HOST(void)
 
     else if (hppa) // hppa/parisc => pa (too short?)
         uname_machine = "PA";
+
+    else if (powerpc64)
+        uname_machine = "PPC64";
+    else if (powerpc)
+        uname_machine = "PPC";
 
     // Alpha and IA64 are not always 64bits.
     // VMS, HPUX, NT offer 32bit variations, NT/Alpha64 never shipped.
@@ -309,7 +320,6 @@ MxConfigC__HOST(void)
 }
 
 BOOLEAN
-__cdecl
 MxConfigC__CaseInsensitive(void)
 {
 #if defined(_WIN32) || defined(__MSDOS) || defined(__CYGWIN__)
@@ -320,7 +330,6 @@ MxConfigC__CaseInsensitive(void)
 }
 
 char
-__cdecl
 MxConfigC__DeviceSeparator(void)
 {
 #if defined(_WIN32) || defined(__MSDOS)
@@ -331,7 +340,6 @@ MxConfigC__DeviceSeparator(void)
 }
 
 char
-__cdecl
 MxConfigC__DirectorySeparator(void)
 {
 #if defined(_WIN32) || defined(__MSDOS)

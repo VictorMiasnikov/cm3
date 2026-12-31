@@ -59,6 +59,8 @@ TYPE Public = OBJECT
         CBWOp ();
         lock_exchange (READONLY dest, src: Operand; type: Type);
         lock_compare_exchange (READONLY dest, src: Operand; type: Type);
+        lock_exchange_add (READONLY dest, src: Operand; type: Type);
+        lock_or_top_of_stack ();
         write_lock_prefix ();
         pushOp (READONLY src: Operand);
         popOp (READONLY dest: Operand);
@@ -98,17 +100,22 @@ TYPE Public = OBJECT
    G is signed greater
    B for unsigned below is also known as C for carry
    below and less are roughly synonyms in English, but one applies to unsigned, the other signed
-   likewise for above and greater *)
-TYPE Cond =                          { Z,   NZ,   E,   NE,   G,   GE,   L,   LE,   A,   AE,   B,   BE,   Always };
-CONST CondName = ARRAY Cond OF TEXT { "Z", "NZ", "E", "NE", "G", "GE", "L", "LE", "A", "AE", "B", "BE", "*" };
+   likewise for above and greater
+   P is parity, NP no parity: after an x87 compare (FCOM, FNSTSW AX, SAHF)
+   the parity flag is C2, set when the compare was unordered, that is,
+   when an operand was a NaN *)
+TYPE Cond =                          { Z,   NZ,   E,   NE,   G,   GE,   L,   LE,   A,   AE,   B,   BE,   P,   NP,   Always };
+CONST CondName = ARRAY Cond OF TEXT { "Z", "NZ", "E", "NE", "G", "GE", "L", "LE", "A", "AE", "B", "BE", "P", "NP", "*" };
 
 CONST revcond = ARRAY Cond OF Cond
   { Cond.Z, Cond.NZ, Cond.E, Cond.NE, Cond.L, Cond.LE,
-    Cond.G, Cond.GE, Cond.B, Cond.BE, Cond.A, Cond.AE, Cond.Always };
+    Cond.G, Cond.GE, Cond.B, Cond.BE, Cond.A, Cond.AE,
+    Cond.P, Cond.NP, Cond.Always };
 
 CONST unscond = ARRAY Cond OF Cond
   { Cond.Z, Cond.NZ, Cond.E, Cond.NE, Cond.A, Cond.AE,
-    Cond.B, Cond.BE, Cond.A, Cond.AE, Cond.B, Cond.BE, Cond.Always };
+    Cond.B, Cond.BE, Cond.A, Cond.AE, Cond.B, Cond.BE,
+    Cond.P, Cond.NP, Cond.Always };
 
 TYPE
   BrOpCode = RECORD
@@ -129,6 +136,8 @@ CONST bropcode = ARRAY Cond OF BrOpCode
     BrOpCode { "JAE", 16_73 },
     BrOpCode { "JB",  16_72 },
     BrOpCode { "JBE", 16_76 },
+    BrOpCode { "JP",  16_7A },
+    BrOpCode { "JNP", 16_7B },
     BrOpCode { "JMP", -1    } };
 
 TYPE
@@ -150,6 +159,8 @@ CONST condopcode = ARRAY Cond OF CondOpCode
     CondOpCode { "SETAE", 16_93 },
     CondOpCode { "SETB",  16_92 },
     CondOpCode { "SETBE", 16_96 },
+    CondOpCode { "SETP",  16_9A },
+    CondOpCode { "SETNP", 16_9B },
     CondOpCode { "",      -1    } };
 
 TYPE
@@ -167,7 +178,8 @@ TYPE FOp = { fCOM, fCOMP, fCOMPP, fDECSTP, fINCSTP, fFREE,
              fNCLEX, fABS,
              fCHS, fNSTSWAX, fILD, fISTP, fLDCW, fSTCW,
              fLD, fSTP, fADDP, fSUBP, fSUBPR, fMUL, fDIV,
-             fNOP };
+             fNOP,
+             fILD64, fISTP64 };  (* FILD m64int, FISTP m64int: LONGINT *)
 
 CONST fopcode = ARRAY FOp OF FOpCode
   { FOpCode { "FCOM",    -1,    -1,    0, 16_D8, 16_D0, 0,  0,  2, 0, FALSE },
@@ -191,7 +203,9 @@ CONST fopcode = ARRAY FOp OF FOpCode
     FOpCode { "FSUBR",   16_D8, 16_DC, 5, 16_DE, 16_E0, -1, 0,  2, 1, TRUE  },
     FOpCode { "FMUL",    16_D8, 16_DC, 1, 16_DE, 16_C8, -1, 0,  2, 1, TRUE  },
     FOpCode { "FDIV",    16_D8, 16_DC, 6, 16_DE, 16_F8, -1, 0,  2, 1, TRUE  },
-    FOpCode { "FNOP",    -1,    -1,    0, -1,    -1,    0,  0,  0, 0, FALSE }};
+    FOpCode { "FNOP",    -1,    -1,    0, -1,    -1,    0,  0,  0, 0, FALSE },
+    FOpCode { "FILD",    16_DF, -1,    5, -1,    -1,    1,  1,  0, 0, FALSE },
+    FOpCode { "FISTP",   16_DF, -1,    7, -1,    -1,    -1, -1, 1, 1, FALSE }};
 
 TYPE
   FImOp = RECORD

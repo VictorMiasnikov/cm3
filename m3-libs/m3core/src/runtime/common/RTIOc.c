@@ -1,6 +1,45 @@
-#ifdef _WIN32 /* Do not accidentally export printf. This will break p227/p228. */
+#ifdef _WIN32
+/* Not printf: the C run time's stdio functions are inline in its headers,
+   so using one defines it in this object, and m3core.dll would export it.
+   PutLong and PutLongHex format their digits here and write them through
+   RTIO.PutChars; PutE, PutF, PutG and PutBytes are not on Windows.  (p227
+   and p228, which use the two, did not link.) */
 
-char RTIOc_avoid_empty_file_warning_unique_0671f719f3a74ea2b7ba81b160caa215;
+#ifndef INCLUDED_M3CORE_H
+#include "m3core.h"
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void RTIO__PutChars(ADDRESS a, INTEGER n);
+
+void RTIO__PutLong(LONGINT i)
+{
+    char buf[24];
+    int j = sizeof (buf);
+    UINT64 u = (i < 0) ? (UINT64)0 - (UINT64)i : (UINT64)i;
+    do { buf[--j] = (char)('0' + (int)(u % 10)); u /= 10; } while (u);
+    if (i < 0) buf[--j] = '-';
+    RTIO__PutChars((ADDRESS)(buf + j), (INTEGER)(sizeof (buf) - j));
+}
+
+void RTIO__PutLongHex(LONGINT i)
+{
+    static const char digits[] = "0123456789abcdef";
+    char buf[24];
+    int j = sizeof (buf);
+    UINT64 u = (UINT64)i;
+    do { buf[--j] = digits[u & 15]; u >>= 4; } while (u);
+    buf[--j] = 'x';
+    buf[--j] = '0';
+    RTIO__PutChars((ADDRESS)(buf + j), (INTEGER)(sizeof (buf) - j));
+}
+
+#ifdef __cplusplus
+} /* extern C */
+#endif
 
 #else
 
@@ -18,30 +57,30 @@ char RTIOc_avoid_empty_file_warning_unique_0671f719f3a74ea2b7ba81b160caa215;
 extern "C" {
 #endif
 
-void __cdecl RTIO__Flush(void);
+void RTIO__Flush(void);
 
-void __cdecl RTIO__PutE(double a)
+void RTIO__PutE(double a)
 {
     RTIO__Flush();
     printf("%e", a);
     fflush(NULL);
 }
 
-void __cdecl RTIO__PutF(double a)
+void RTIO__PutF(double a)
 {
     RTIO__Flush();
     printf("%f", a);
     fflush(NULL);
 }
 
-void __cdecl RTIO__PutG(double a)
+void RTIO__PutG(double a)
 {
     RTIO__Flush();
     printf("%g", a);
     fflush(NULL);
 }
 
-void __cdecl RTIO__PutBytes(ADDRESS addr, INTEGER icount)
+void RTIO__PutBytes(ADDRESS addr, INTEGER icount)
 {
     WORD_T const count = (WORD_T)icount; // Modula-3 lacks unsigned types, pass as signed and cast.
     unsigned char const * const p = (const unsigned char*)addr;
@@ -68,14 +107,14 @@ void __cdecl RTIO__PutBytes(ADDRESS addr, INTEGER icount)
     fflush(NULL);
 }
 
-void __cdecl RTIO__PutLong(LONGINT i)
+void RTIO__PutLong(LONGINT i)
 {
     RTIO__Flush();
     printf("%" I64 "d", i);
     fflush(NULL);
 }
 
-void __cdecl RTIO__PutLongHex(LONGINT i)
+void RTIO__PutLongHex(LONGINT i)
 {
     RTIO__Flush();
     printf("0x%" I64 "x", (UINT64)i);

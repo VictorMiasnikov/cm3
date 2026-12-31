@@ -57,11 +57,23 @@ FROM RT0 IMPORT Typecode;
    to machines with more or less memory (e.g. more memory => larger pages).
    (note that memory can be added/removed to some running systems!
    not to mention overall system memory pressure..)
+
+   Larger pages are not cheaper for the collector.  An ambiguous root
+   (a word on a thread stack that might be a pointer) pins its whole page,
+   and the flip cleans every pinned page in full, so both the memory a
+   collection keeps and its longest pause grow with the page size.  Pinned
+   pages also count as survivors, which raises the next collection's
+   threshold without saving work.  Measured on AMD64_LINUX (compiling
+   m3core, libm3 and m3front, and two allocation benchmarks), 256K pages
+   took 8-14% more CPU than 64K, with pauses two to three times as long and
+   three times the pinned memory; 16K was a few percent better than 64K, but is
+   below the Windows granularity above.
 *)
 
 CONST
-  BytesPerPage    = 65536;
   LogBytesPerPage = 16;
+  (*16 -> 65536, 18 -> 262144, 20 -> 1048576*)
+  BytesPerPage    = Word.LeftShift(1, LogBytesPerPage);
   AdrPerPage      = BytesPerPage;
   LogAdrPerPage   = LogBytesPerPage;
 
@@ -187,8 +199,8 @@ PROCEDURE UnsafeGetShape (    r          : REFANY;
 
 (****** LOW-LEVEL ALLOCATOR/COLLECTOR *****)
 
-CONST MaxAlignment  = 8;
-CONST MaxAlignMask  = 2_0111;     (* bit mask to capture MaxAlignment *)
+CONST MaxAlignment  = 16;
+CONST MaxAlignMask  = 2_1111;     (* bit mask to capture MaxAlignment *)
 TYPE  MaxAlignRange = [0 .. MaxAlignment - 1];
 
 VAR align: ARRAY MaxAlignRange, [1 .. MaxAlignment] OF CARDINAL;
@@ -229,6 +241,14 @@ TYPE
 (* Flush cached thread state, on GC flip and thread death *)
 PROCEDURE FlushThreadState (VAR thread: ThreadState);
 
+VAR worldStoppedBy: UNTRACED REF ThreadState := NIL;
+(* While RTThread.SuspendOthers has the other threads stopped, the heap
+   state of the thread that stopped them; otherwise NIL.  Set and cleared
+   by the preemptive thread packages, only while the others are stopped.
+   That thread must not call malloc or free (untraced NEW or DISPOSE)
+   until it resumes them, since a stopped thread may hold the C heap's
+   lock; the untraced allocator checks this and aborts. *)
+
 (* RegisterFinalCleanup is available for low-level cleanup by the thread
    package.  If "r" is registered for cleanup, then just before "r" is
    freed, the cleanup procedure "p" is called.  This procedure is allowed
@@ -267,7 +287,12 @@ TYPE
 PROCEDURE RegisterMonitor (cl: MonitorClosure);
 (* Before each collection, the collector calls all registered 'before'
    procedures; after each collection, the collector calls all registered
-   'after' procedures. *)
+   'after' procedures.
+
+   The 'before' procedures run while all other threads are suspended, and
+   a suspended thread may hold any lock, including the C heap's.  So a
+   'before' procedure must not call malloc or free (no untraced NEW or
+   DISPOSE) and must not acquire a mutex that another thread could hold. *)
 
 PROCEDURE UnregisterMonitor (cl: MonitorClosure);
 (* removes m's procedures from the registered set. *)
@@ -292,7 +317,10 @@ TYPE
 PROCEDURE VisitAllRefs (proc: RefVisitor);
 (* Visit all the traced references in the heap, and call proc.visit for
    each one of them.  Garbage collection is disabled during that visit and
-   you should refrain from allocating memory in proc. *)
+   you should refrain from allocating memory in proc.  The other threads
+   are suspended during the visit, so proc must not call malloc or free
+   (no untraced NEW or DISPOSE) or acquire a mutex another thread could
+   hold: the suspended thread may be holding it. *)
 
 (****** INITIALIZATION ******)
 

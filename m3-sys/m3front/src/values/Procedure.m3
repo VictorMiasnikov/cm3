@@ -13,7 +13,7 @@ IMPORT M3, M3ID, CG, Value, ValueRep, Type, Scope, Error, Host;
 IMPORT ProcType, Stmt, BlockStmt, Marker, Coverage, M3RT;
 IMPORT CallExpr, Token, Variable, ProcExpr, Tracer, RTIO, RTParams;
 IMPORT Scanner, Decl, ESet, ProcBody, Target, Expr, Formal, Jmpbufs;
-IMPORT Module;
+IMPORT Module, RunTyme;
 FROM Scanner IMPORT GetToken, Match, MatchID, cur;
 
 VAR debug := FALSE;
@@ -122,7 +122,12 @@ PROCEDURE ParseDecl (READONLY att: Decl.Attributes;
       END;
     END;
     IF (cc = NIL) THEN cc := Target.DefaultCall; END;
-    t.signature := ProcType.ParseSignature (id, cc);
+    (* An EXTERNAL procedure always has a convention, the default if its
+       pragma names none; it passes records as C does (#1539).  Any other
+       procedure has one only from a pragma such as <*CALLBACK*>. *)
+    t.signature := ProcType.ParseSignature (id, cc,
+                     explicitCC := (att.callingConv # NIL)
+                                   AND NOT att.isExternal);
 
     IF debug THEN
       RTIO.PutText ("ParseDecl id:");
@@ -300,8 +305,52 @@ PROCEDURE Check (p: T;  VAR cs: Value.CheckState) =
 
     Value.TypeCheck (p.intf_peer, cs);
 
+    IF p.external THEN CheckExternalFormals (p) END;
+
     (* defer the rest to CheckBody *)
   END Check;
+
+PROCEDURE CheckExternalFormals (p: T) =
+(* A formal or the result of an EXTERNAL procedure, a C function, that is
+   itself a procedure is called by C (a callback) or from Modula-3 through
+   a procedure value.  Neither passes or returns records as C does (#1655). *)
+  VAR formal := ProcType.Formals (p.signature);  info: Formal.Info;
+      why: TEXT;
+  BEGIN
+    WHILE (formal # NIL) DO
+      Formal.Split (formal, info);
+      IF ProcType.CByValue (info.type, why) THEN
+        Error.ID (p.name, "EXTERNAL procedure cannot take procedure"
+          & " parameter '" & M3ID.ToText (info.name) & "': in the type of '"
+          & M3ID.ToText (info.name) & "', " & why
+          & "; only a direct call of an EXTERNAL procedure does that");
+      END;
+      formal := formal.next;
+    END;
+    IF ProcType.CByValue (ProcType.Result (p.signature), why) THEN
+      Error.ID (p.name, "EXTERNAL procedure cannot return a procedure: in"
+        & " the result's type, " & why
+        & "; only a direct call of an EXTERNAL procedure does that");
+    END;
+  END CheckExternalFormals;
+
+PROCEDURE CheckValueUse (v: Value.T) =
+  VAR why: TEXT;
+  BEGIN
+    TYPECASE Value.Base (v) OF
+    | NULL =>
+    | T(t) =>
+        IF t.external AND ProcType.CByValue (t.signature, why) THEN
+          (* Only a warning: the value is legal, and handed back to C (a
+             callback) it is called with C's convention.  A call through
+             it from Modula-3 passes the record by address. *)
+          Error.WarnID (2, t.name, "EXTERNAL procedure with a record by value"
+            & " used as a procedure value: a call through it from Modula-3 does"
+            & " not use C's convention");
+        END;
+    ELSE
+    END;
+  END CheckValueUse;
 
 PROCEDURE CheckBody (p: T;  VAR cs: Value.CheckState) =
   VAR
@@ -398,6 +447,7 @@ PROCEDURE Load (t: T) =
     IF (t.builtin) THEN
       Error.ID (t.name, "builtin operation is not a procedure");
     END;
+    CheckValueUse (t);
     IF (t.impl_peer # NIL) THEN t := t.impl_peer; END;
     t.used := TRUE;
     Value.Declare (t);
@@ -447,7 +497,8 @@ PROCEDURE ImportProc (p: T;  name: TEXT;  n_formals: INTEGER;
     <*ASSERT p.cg_proc = NIL*>
     p.next_cg_proc := cg_procs;  cg_procs := p;
     p.cg_proc := CG.Import_procedure (id, n_formals,
-                                      cg_result, cc, new, return_typeid, return_typename);
+                                      cg_result, cc, new, return_typeid, return_typename,
+                                      external := p.external);
     IF (new) THEN
       (* declare the formals *)
       IF (p.syms # NIL) THEN
@@ -644,12 +695,16 @@ PROCEDURE GenBody (p: T) =
     l        : CG.Label;
     frame    : CG.Var;
     cconv    : CG.CallingConvention;
+    outer    : Tracer.T := NIL;
   BEGIN
     IF (Host.inline_nested_procs)
       AND (p.body # NIL) AND (p.body.level > 0) THEN
-      (* make sure outer-level variable initializations are traced
-         in the outer procedure, before we enter the nested one.*)
-      Tracer.EmitPending ();
+      (* The outer procedure's pending traces belong to the outer
+         procedure, after its own initializations, in their order: set
+         them aside while this one is compiled, inside the outer's
+         initialization.  Emitting them here put a formal's trace after a
+         local's that was scheduled first (p313, gcc backend). *)
+      outer := Tracer.SetAside ();
     END;
 
     Scanner.offset := p.origin;
@@ -689,6 +744,7 @@ PROCEDURE GenBody (p: T) =
     CG.End_procedure (p.cg_proc);
 
     Scope.Pop (zz);
+    Tracer.Restore (outer);
   END GenBody;
 
 PROCEDURE StartRaises (t: T;  VAR(*OUT*)l: CG.Label; VAR(*OUT*)frame: CG.Var) =
@@ -699,26 +755,30 @@ PROCEDURE StartRaises (t: T;  VAR(*OUT*)l: CG.Label; VAR(*OUT*)frame: CG.Var) =
     IF ESet.RaisesAny (raises) THEN RETURN END;
 
     IF Target.Has_stack_walker THEN
-      frame_size := 0;
+      (* No frame: the body is a try region whose landing pad checks an
+         exception leaving the procedure against its RAISES clause
+         (EndRaises).  'frame' holds the activation the pad catches. *)
+      frame := Marker.DeclareCatchInfo ();
+      l := CG.Next_label (4);
+      CG.Set_label (l, barrier := TRUE);
+      CG.Start_try ();
+      Marker.PushRaises (l, l+1, raises, frame, l_stopBody := l+2);
+      Marker.SaveFrame ();
+      RETURN;
     ELSIF ESet.RaisesNone (raises) THEN
       frame_size := M3RT.EF_SIZE;
     ELSE
       frame_size := M3RT.EF3_SIZE;
     END;
-    frame := NIL;
-    IF frame_size # 0 THEN
-      frame := CG.Declare_local (M3ID.NoID, frame_size, Target.Address.align,
-                                 CG.Type.Struct, 0, in_memory := TRUE,
-                                 up_level := FALSE, f := CG.Never);
-    END;
+    frame := CG.Declare_local (M3ID.NoID, frame_size, Target.Address.align,
+                               CG.Type.Struct, 0, in_memory := TRUE,
+                               up_level := FALSE, f := CG.Never);
 
     l := CG.Next_label (2);
     CG.Set_label (l, barrier := TRUE);
     Marker.PushRaises (l, l+1, raises, frame);
 
-    IF Target.Has_stack_walker THEN
-      Marker.SaveFrame ();
-    ELSIF ESet.RaisesNone (raises) THEN
+    IF ESet.RaisesNone (raises) THEN
       Marker.PushFrame (frame, M3RT.HandlerClass.RaisesNone);
     ELSE
       ESet.GetAddress (raises, eset, eoffset);
@@ -729,17 +789,55 @@ PROCEDURE StartRaises (t: T;  VAR(*OUT*)l: CG.Label; VAR(*OUT*)frame: CG.Var) =
   END StartRaises;
 
 PROCEDURE EndRaises (t: T;  l: CG.Label;  frame: CG.Var;  fallThru: BOOLEAN) =
-  VAR raises: ESet.T;
+  VAR raises: ESet.T;  eset: CG.Var;  eoffset: INTEGER;  proc: T;
+      catches := ARRAY [0..0] OF CG.TypeUID {0};
   BEGIN
     IF (NOT Host.doRaisesChk) OR (NOT t.needs_raises) THEN RETURN END;
     raises := ProcType.Raises (t.signature);
     IF ESet.RaisesAny (raises) THEN RETURN END;
-    CG.Set_label (l+1, barrier := TRUE);
-    Marker.Pop ();
     IF Target.Has_stack_walker THEN
-      (* nothing to do on exit *)
-    ELSIF fallThru THEN
-      Marker.PopFrame (frame);
+      Marker.Pop ();
+      (* Jump over the landing pad: only an exception reaches it. *)
+      IF fallThru THEN CG.Jump (l+3) END;
+      CG.End_try ();
+
+      (* The landing pad: catch every exception leaving the body. *)
+      CG.Set_label (l+1, barrier := TRUE);
+      Marker.CatchActivation (l+1, catches, frame);
+
+      (* An unmatched exception from a TRY-EXCEPT in the body may jump here
+         too, its activation in 'frame' (TryStmt.Compile1).  CheckRaises
+         returns if the clause lets it through, and it is then resumed, as
+         TryStmt.Compile1 resumes one no handler matched; otherwise the
+         backstop reports it, as RTExFrame does on the first pass.  The
+         back ends know ResumeRaise does not return, so the end of a
+         function is not reachable through the pad. *)
+      CG.Set_label (l+2);
+      proc := RunTyme.LookUpProc (RunTyme.Hook.CheckRaisesEx);
+      StartCall (proc);
+      CG.Load_addr (frame, 0, Target.Address.align);
+      CG.Pop_param (CG.Type.Addr);
+      IF ESet.RaisesNone (raises) THEN
+        CG.Load_nil ();
+      ELSE
+        ESet.GetAddress (raises, eset, eoffset);
+        CG.Load_addr_of (eset, eoffset, Target.Address.align);
+      END;
+      CG.Pop_param (CG.Type.Addr);
+      EmitCall (proc);
+      proc := RunTyme.LookUpProc (RunTyme.Hook.ResumeRaiseEx);
+      StartCall (proc);
+      Marker.LoadCaught (frame);
+      CG.Pop_param (CG.Type.Addr);
+      EmitCall (proc);
+
+      IF fallThru THEN CG.Set_label (l+3, barrier := TRUE) END;
+    ELSE
+      CG.Set_label (l+1, barrier := TRUE);
+      Marker.Pop ();
+      IF fallThru THEN
+        Marker.PopFrame (frame);
+      END;
     END;
   END EndRaises;
 

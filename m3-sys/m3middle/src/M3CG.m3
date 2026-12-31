@@ -327,10 +327,13 @@ PROCEDURE declare_raises (xx: T;  n: Name) =
 PROCEDURE declare_object (xx: T; t, super: TypeUID;
                           brand: TEXT;  traced: BOOLEAN;
                           n_fields, n_methods: INTEGER;
-                          field_size: BitSize; super_typename: Name) =
+                          field_size: BitSize;
+                          field_offset, method_offset : INTEGER;
+                          super_typename: Name) =
   BEGIN
     xx.child.declare_object (t, super, brand, traced, n_fields, n_methods,
-                             field_size, super_typename);
+                             field_size, field_offset,
+                             method_offset, super_typename);
   END declare_object;
 
 PROCEDURE declare_method (xx: T;  n: Name;  signature: TypeUID) =
@@ -475,9 +478,10 @@ PROCEDURE init_float (xx: T;  o: ByteOffset;  READONLY f: Target.Float) =
 PROCEDURE import_procedure (xx: T;  n: Name;  n_params: INTEGER;
                           ret_type: Type;  cc: CallingConvention;
                           return_typeid: TypeUID;
-                          return_typename: Name): Proc =
+                          return_typename: Name;
+                          external: BOOLEAN): Proc =
   BEGIN
-    RETURN xx.child.import_procedure (n, n_params, ret_type, cc, return_typeid, return_typename);
+    RETURN xx.child.import_procedure (n, n_params, ret_type, cc, return_typeid, return_typename, external);
   END import_procedure;
 
 PROCEDURE declare_procedure (xx: T;  n: Name;  n_params: INTEGER;

@@ -95,17 +95,19 @@ proc configure_c_compiler() is
   % Clang assembler gives warnings for -fPIC, which appears meaningless (review for arm/arm64).
   %
   %SYSTEM_CC = "gcc -g -fPIC"
-  SYSTEM_CC = "g++ -g -fPIC"
+  SYSTEM_CC = "g++ -fPIC"
   SYSTEM_CC = SYSTEM_CC & " -Wall"
   SYSTEM_CC = SYSTEM_CC & " -Werror"
   SYSTEM_CC = SYSTEM_CC & " -Wno-return-type"
   SYSTEM_CC = SYSTEM_CC & " -Wno-missing-braces"
+  % A procedure that only calls itself is legal Modula-3 (c136).
+  SYSTEM_CC = SYSTEM_CC & " -Wno-infinite-recursion"
   %SYSTEM_CC = SYSTEM_CC & " -Wextra"
   %SYSTEM_CC = SYSTEM_CC & " -Wno-missing-field-initializers"
   %SYSTEM_CC = SYSTEM_CC & " -Wno-unused-parameter"
   % Usocket.c:31: warning: comparison of unsigned expression < 0 is always false
-  SYSTEM_CC_ASM = "g++"
   %SYSTEM_CC_ASM = "gcc"
+  SYSTEM_CC_ASM = "clang++"
   local m = " -m" & {"32BITS":"32","64BITS":"64"}{WORD_SIZE}
   local arch = " -arch " & DarwinArch
   if not equal(try_exec("@" & SYSTEM_CC & m & " -c -x c /dev/null -o /dev/null 2>&1 | fgrep \"cc1: error: invalid option \\\`32'\" >/dev/null"), 0)
@@ -140,8 +142,12 @@ LIBGL_DYLIB = OPENGL_FRAMEWORK & "/Versions/A/Libraries/libGL.dylib"
 SYSTEM_LIBS = {
 % "LIBC"       : [ "-lSystem" ],
   "LEX-YACC"   : [ "-ll" ],
-  "FLEX-BISON" : [ "-lfl" ],
-  "TCP"        : [ ]
+  % macOS has no libfl; its libl has the yywrap a flex scanner needs.
+  "FLEX-BISON" : [ "-ll" ],
+  "TCP"        : [ ],
+  % libunwind is always available in libSystem.B.dylib on macOS, no extra link flags needed.
+  % Tested only on AMD64 and ARM64 (not I386, PPC, PPC64, ARM).
+  "UNWIND"     : [ ],
 % below: X11, ODBC, POSTGRES95, MOTIF. OPENGL
 }
 
@@ -164,6 +170,52 @@ proc internal_configure_system_lib(name, known, args) is
   %error("2:" & name)
 end
 
+% ODBC is iODBC. macOS stopped shipping it, so use it only if a package
+% manager installed it (Homebrew on Apple silicon or Intel, or MacPorts).
+% Looking for the library file is cheap, unlike a test link, which would run
+% on every cm3 invocation.  Without ODBC, m3-db/odbc builds nothing and
+% m3-db/db uses its ODBC stub.
+
+proc configure_odbc() is
+  if SYSTEM_LIBS contains "ODBC"
+    return
+  end
+  foreach dir in [ "/opt/homebrew/lib", "/usr/local/lib", "/opt/local/lib" ]
+    if FileExists(dir & "/libiodbc.dylib")
+      SYSTEM_LIBS{"ODBC"} = [ "-L" & dir, "-liodbc", "-liodbcinst" ]
+      return
+    end
+  end
+end
+
+% X11 and OpenGL come from XQuartz, in /opt/X11 (macOS has not shipped X11
+% since 10.8).  On the current targets, use them only if XQuartz has the
+% libraries the GUI packages link; otherwise leave X11 out, so HasTrestle()
+% is FALSE and m3-ui/X11R4 stops with a message saying to install XQuartz,
+% instead of the GUI packages failing at link time.
+
+proc configure_x11() is
+  if SYSTEM_LIBS contains "X11"
+    return
+  end
+  local x11 = [ "Xft", "fontconfig", "Xaw", "Xmu", "Xext", "Xt", "SM", "ICE",
+                "Xpm", "X11" ]
+  local flags = [ "-L/opt/X11/lib" ]
+  foreach lib in x11
+    if not FileExists("/opt/X11/lib/lib" & lib & ".dylib")
+      return
+    end
+    flags += "-l" & lib
+  end
+  foreach lib in [ "GLU", "GL" ]
+    if not FileExists("/opt/X11/lib/lib" & lib & ".dylib")
+      return
+    end
+  end
+  SYSTEM_LIBS{"X11"} = flags
+  SYSTEM_LIBS{"OPENGL"} = [ "-L/opt/X11/lib", "-lGLU", "-lGL" ]
+end
+
 proc configure_system_libs() is
 
   % X11 is no longer provided by Apple.
@@ -171,12 +223,11 @@ proc configure_system_libs() is
   % OpenGL is similarly affected?
   % see http://xquartz.macosforge.org.
 
-  if not equal(TARGET, "ARM64_DARWIN")
+  configure_odbc()
 
-    internal_configure_system_lib(
-      "ODBC",
-      not equal(TARGET, "PPC64_DARWIN"),
-      ["-liodbc", "-liodbcinst"])
+  if equal(TARGET, "ARM64_DARWIN") or equal(TARGET, "AMD64_DARWIN")
+    configure_x11()
+  else
 
     internal_configure_system_lib(
       "X11",

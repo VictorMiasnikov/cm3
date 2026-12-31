@@ -143,7 +143,6 @@ PROCEDURE Init (t: T;  c: Class) =
     t.checked    := FALSE;
     t.errored    := FALSE;
     t.next       := cur.module_types;   cur.module_types := t;
-    t.info.lazyAligned := FALSE;
   END Init;
 
 (*EXPORTED*)
@@ -353,21 +352,6 @@ PROCEDURE LoadScalar (t: T) =
         (* skip -- either it's structured or it's an error *)
     END;
   END LoadScalar;
-
-(*EXPORTED*)
-PROCEDURE IsLazyAligned (t: T): BOOLEAN =
-  BEGIN
-    IF t = NIL THEN RETURN FALSE END;
-    RETURN t.info.lazyAligned;
-  END IsLazyAligned;
-
-(*EXPORTED*)
-PROCEDURE SetLazyAlignment (t: T; on: BOOLEAN) =
-  BEGIN
-    IF t # NIL THEN
-      t.info.lazyAligned := on;
-    END;
-  END SetLazyAlignment;
 
 (*EXPORTED*)
 PROCEDURE BeginSetGlobals () =
@@ -932,11 +916,31 @@ PROCEDURE Zero (full_t: T) =
           AND (t.info.alignment >= Target.Integer.align)
           AND (size MOD Target.Integer.align = 0) THEN
           ZeroWords (size);
+        ELSIF (size MOD Target.Byte) # 0 THEN
+          (* A packed type of a size that is not whole bytes (BITS 63 FOR
+             ARRAY [0 .. 62] OF BITS 1 FOR BOOLEAN): CG.Zero clears only
+             whole units of memory. *)
+          ZeroBits (size);
         ELSE
           CG.Zero (size);
         END;
     END;
   END Zero;
+
+PROCEDURE ZeroBits (size: INTEGER) =
+  (* Mem [s0.A : size] := 0, in pieces of a word or less; pop. *)
+  VAR lv := CG.Pop ();  offset := 0;  n: INTEGER;
+  BEGIN
+    WHILE (size > 0) DO
+      n := MIN (size, Target.Integer.size);
+      CG.Push (lv);
+      CG.Load_integer (Target.Integer.cg_type, TInt.Zero);
+      CG.Store_indirect (Target.Integer.cg_type, offset, n);
+      INC (offset, n);
+      DEC (size, n);
+    END;
+    CG.Free (lv);
+  END ZeroBits;
 
 PROCEDURE ZeroWords (size: INTEGER) =
   VAR lv := CG.Pop ();  offset := 0;
@@ -1006,24 +1010,16 @@ PROCEDURE ScalarNoStraddle
    is no greater than its alignment. *) 
   VAR u := Check (t);
   BEGIN
-    IF u.info.lazyAligned THEN
-      RETURN (offset MOD 8 = 0);
-    ELSE
-      <* ASSERT u.info.size <= u.info.alignment *> 
-      RETURN (offset MOD u.info.alignment = 0);
-    END;
+    <* ASSERT u.info.size <= u.info.alignment *> 
+    RETURN (offset MOD u.info.alignment = 0);
   END ScalarNoStraddle;
 
 (*EXPORTED (TypeRep.i3) *)
 PROCEDURE AddrNoStraddle
   (t: TT;  offset: INTEGER; <*UNUSED*> IsEltOrField: BOOLEAN): BOOLEAN =
-  VAR u := Check (t);
   BEGIN
-    IF u.info.lazyAligned THEN
-      RETURN (offset MOD 8 = 0);
-    ELSE
-      RETURN (offset MOD Target.Address.align = 0);
-    END;
+    EVAL Check (t);
+    RETURN (offset MOD Target.Address.align = 0);
   END AddrNoStraddle;
 
 BEGIN

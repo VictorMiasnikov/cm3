@@ -609,7 +609,9 @@ PROCEDURE declare_raises (u: U;  n: Name) =
 PROCEDURE declare_object (u: U;  t, super: TypeUID;
                           brand: TEXT;  traced: BOOLEAN;
                           n_fields, n_methods: INTEGER;
-                          field_size: BitSize; <*UNUSED*>super_typename: Name) =
+                          field_size: BitSize;
+                          field_offset, method_offset : INTEGER;
+                          <*UNUSED*>super_typename: Name) =
   BEGIN
     Cmd  (u, "declare_object");
     Tipe (u, t);
@@ -619,6 +621,8 @@ PROCEDURE declare_object (u: U;  t, super: TypeUID;
     Int  (u, n_fields);
     Int  (u, n_methods);
     BInt (u, field_size);
+    Int  (u, field_offset);
+    Int  (u, method_offset);
     NL   (u);
   END declare_object;
 
@@ -920,7 +924,8 @@ PROCEDURE NewProc (u: U): Proc =
 PROCEDURE import_procedure (u: U;  n: Name;  n_params: INTEGER;
                             ret_type: Type;  cc: CallingConvention;
                             <*UNUSED*>return_typeid: TypeUID;
-                            <*UNUSED*>return_typename: Name): Proc =
+                            <*UNUSED*>return_typename: Name;
+                            external: BOOLEAN): Proc =
   VAR p := NewProc (u);
   BEGIN
     Cmd   (u, "import_procedure");
@@ -929,6 +934,7 @@ PROCEDURE import_procedure (u: U;  n: Name;  n_params: INTEGER;
     TName (u, ret_type);
     Int   (u, cc.m3cg_id);
     PName (u, p);
+    Bool  (u, external);
     NL    (u);
     (* TODO return_typename but it not used *)
     RETURN p;

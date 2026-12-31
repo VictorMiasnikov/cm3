@@ -56,7 +56,10 @@ PROCEDURE EqCheck (a: P;  e: Expr.T;  <*UNUSED*> x: M3.EqAssumption): BOOLEAN =
   BEGIN
     TYPECASE e OF
     | NULL => RETURN FALSE;
-    | P(b) => RETURN TFloat.EQ (a.val, b.val);
+    | P(b) => RETURN TFloat.Identical (a.val, b.val);
+              (* ^the same constant, which 0.0 and -0.0 are not, though
+                 they are equal: a default of the one and of the other are
+                 two types, as their fingerprints are (GenFPLiteral). *)
     ELSE      RETURN FALSE;
     END;
   END EqCheck;
@@ -146,16 +149,14 @@ PROCEDURE Max (a, b: Expr.T;  VAR c: Expr.T): BOOLEAN =
   END Max;
 
 PROCEDURE Negate (a: Expr.T;  VAR c: Expr.T): BOOLEAN =
-  VAR x, zero, res: Target.Float;
+  VAR x: Target.Float;
   BEGIN
     IF NOT Split (a, x) THEN RETURN FALSE END;
-    CASE TFloat.Prec (x) OF
-    | Target.Precision.Short    => zero := TFloat.ZeroR;
-    | Target.Precision.Long     => zero := TFloat.ZeroL;
-    | Target.Precision.Extended => zero := TFloat.ZeroX;
-    END;
-    IF NOT TFloat.Subtract (zero, x, res) THEN RETURN FALSE END;
-    c := New (res);
+    (* The value with its sign changed, which is not zero less the value:
+       0.0 - 0.0 is 0.0, so the constant -0.0 was 0.0, where the same
+       expression of a variable is -0.0. *)
+    TFloat.Negate (x, x);
+    c := New (x);
     RETURN TRUE;
   END Negate;
 
@@ -178,7 +179,7 @@ PROCEDURE Floor (a: Expr.T;  t: Type.T;  VAR c: Expr.T): BOOLEAN =
   VAR x: Target.Float;  min, max, res: Target.Int;
   BEGIN
     IF NOT Split (a, x) THEN RETURN FALSE END;
-    IF NOT TInt.FromInt (TFloat.Floor (x), res) THEN RETURN FALSE END;
+    IF NOT TFloat.Floor (x, res) THEN RETURN FALSE END;
     IF NOT Type.GetBounds (t, min, max) THEN RETURN FALSE END;
     IF TInt.LT (res, min) OR TInt.LT (max, res) THEN RETURN FALSE END;
     c := IntegerExpr.New (t, res);
@@ -189,7 +190,7 @@ PROCEDURE Ceiling (a: Expr.T;  t: Type.T;  VAR c: Expr.T): BOOLEAN =
   VAR x: Target.Float;  min, max, res: Target.Int;
   BEGIN
     IF NOT Split (a, x) THEN RETURN FALSE END;
-    IF NOT TInt.FromInt (TFloat.Ceiling (x), res) THEN RETURN FALSE END;
+    IF NOT TFloat.Ceiling (x, res) THEN RETURN FALSE END;
     IF NOT Type.GetBounds (t, min, max) THEN RETURN FALSE END;
     IF TInt.LT (res, min) OR TInt.LT (max, res) THEN RETURN FALSE END;
     c := IntegerExpr.New (t, res);
@@ -200,7 +201,7 @@ PROCEDURE Trunc (a: Expr.T;  t: Type.T;  VAR c: Expr.T): BOOLEAN =
   VAR x: Target.Float;  min, max, res: Target.Int;
   BEGIN
     IF NOT Split (a, x) THEN RETURN FALSE END;
-    IF NOT TInt.FromInt (TFloat.Trunc (x), res) THEN RETURN FALSE END;
+    IF NOT TFloat.Trunc (x, res) THEN RETURN FALSE END;
     IF NOT Type.GetBounds (t, min, max) THEN RETURN FALSE END;
     IF TInt.LT (res, min) OR TInt.LT (max, res) THEN RETURN FALSE END;
     c := IntegerExpr.New (t, res);
@@ -211,15 +212,21 @@ PROCEDURE Round (a: Expr.T;  t: Type.T;  VAR c: Expr.T): BOOLEAN =
   VAR x: Target.Float;  min, max, res: Target.Int;
   BEGIN
     IF NOT Split (a, x) THEN RETURN FALSE END;
-    IF NOT TInt.FromInt (TFloat.Round (x), res) THEN RETURN FALSE END;
+    IF NOT TFloat.Round (x, res) THEN RETURN FALSE END;
     IF NOT Type.GetBounds (t, min, max) THEN RETURN FALSE END;
     IF TInt.LT (res, min) OR TInt.LT (max, res) THEN RETURN FALSE END;
     c := IntegerExpr.New (t, res);
     RETURN TRUE;
   END Round;
 
+PROCEDURE IsConst (a: Expr.T): BOOLEAN =
+  VAR x: Target.Float;
+  BEGIN
+    RETURN Split (a, x);
+  END IsConst;
+
 PROCEDURE Float (a: Expr.T;  t: Type.T;  VAR c: Expr.T): BOOLEAN =
-  VAR i: INTEGER;  x, res: Target.Float;  new_pre: Target.Precision;
+  VAR i: Target.Int;  it: Type.T;  x, res: Target.Float;  new_pre: Target.Precision;
   BEGIN
     IF    (t = Reel.T)  THEN new_pre := Target.Precision.Short;
     ELSIF (t = LReel.T) THEN new_pre := Target.Precision.Long;
@@ -228,7 +235,7 @@ PROCEDURE Float (a: Expr.T;  t: Type.T;  VAR c: Expr.T): BOOLEAN =
 
     IF Split (a, x) THEN
       IF NOT TFloat.FloatF (x, new_pre, res) THEN RETURN FALSE END;
-    ELSIF IntegerExpr.ToInt (a, i) THEN
+    ELSIF IntegerExpr.Split (a, i, it) THEN
       IF NOT TFloat.FloatI (i, new_pre, res) THEN RETURN FALSE END;
     ELSE
       RETURN FALSE;
@@ -262,10 +269,12 @@ PROCEDURE Split (e: Expr.T;  VAR x: Target.Float): BOOLEAN =
   END Split;
 
 PROCEDURE IsZeroes (p: P;  <*UNUSED*> lhs: BOOLEAN): BOOLEAN =
+  (* Whether the value is all zero bits, so that storage already zero
+     holds it.  0.0 is; -0.0 is equal to it and is not. *)
   BEGIN
-    RETURN TFloat.EQ (TFloat.ZeroR, p.val)
-        OR TFloat.EQ (TFloat.ZeroL, p.val)
-        OR TFloat.EQ (TFloat.ZeroX, p.val);
+    RETURN TFloat.Identical (TFloat.ZeroR, p.val)
+        OR TFloat.Identical (TFloat.ZeroL, p.val)
+        OR TFloat.Identical (TFloat.ZeroX, p.val);
   END IsZeroes;
 
 PROCEDURE GenFPLiteral (p: P;  buf: M3Buf.T) =

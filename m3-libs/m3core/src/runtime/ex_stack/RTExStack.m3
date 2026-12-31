@@ -4,17 +4,17 @@
 
 UNSAFE MODULE RTExStack EXPORTS RTException;
 
-IMPORT RT0, RTOS, RTError, RTIO, RTStack, RTParams, RTEHScan;
-IMPORT RTProcedureSRC, Cstring;
+IMPORT RT0, RTOS, RTIO, RTStack, RTParams, RTThread;
+IMPORT RTProcedureSRC;
 FROM RT0 IMPORT RaiseActivation;
+(*
+IMPORT Cstring;
+*)
 
 
 VAR
   DEBUG := FALSE;
   dump_enabled := FALSE;
-
-EXCEPTION
-  OUCH; (* to keep the compiler from complaining *)
 
 TYPE
   CharArr = REF ARRAY OF CHAR;
@@ -28,83 +28,77 @@ PROCEDURE AllocBuf(size : INTEGER) : ADDRESS =
     RETURN ADR(arr[0]);
   END AllocBuf;
 
+(* A raise is a C++ throw of the address of a heap copy of the activation.
+   The landing pad cuts the stack back to the handler's frame before the
+   catch clause that M3C generates reads the address from the C++
+   exception object, which the collector doesn't scan.  So the copy must
+   be kept where the collector neither frees nor moves it, and the
+   activation's argument, which the copy may hold the only reference to,
+   kept alive; the argument word is not a traced field.  The thread's
+   raising slot (RTThread.MyRaising), which the collector scans as an
+   ambiguous root, does both: it holds the copy's address and the
+   activation itself.
+
+   The landing pad stores the copy's address and its argument in the
+   handler's frame (Marker.CatchActivation), before any Modula-3 code runs,
+   and the frame, scanned as the slot is, keeps both from then on; so the
+   slot need only cover the flight from the throw to the landing pad, and a
+   later raise, by a FINALLY clause say, may overwrite it.  Each raise has a
+   copy of its own, so that later raise does not overwrite the activation
+   the FINALLY clause will resume.  A resume throws the copy it is given
+   again, as code compiled by a front end that predates CatchActivation
+   (#1745) also expects: such code keeps the thrown address in its frame,
+   though not the argument. *)
+
+PROCEDURE InFlight (copy: ADDRESS): ADDRESS =
+  (* Record the heap copy 'copy' in the raising slot, and return it. *)
+  VAR slot := RTThread.MyRaising ();
+  BEGIN
+    slot.act := LOOPHOLE (copy, UNTRACED REF RaiseActivation)^;
+    slot.copy := copy;
+    RETURN copy;
+  END InFlight;
+
 PROCEDURE Raise (VAR act: RaiseActivation) RAISES ANY =
-  VAR
-    here, f: RTStack.Frame;
-    excRef : REF RaiseActivation;
-    scan : BOOLEAN;
+  VAR copy := NEW (REF RaiseActivation);
   BEGIN
     IF DEBUG THEN
       PutExcept ("RAISE", act);
       PrintStack (act.exception.uid);
     END;
-
-    RTStack.CurrentFrame (here);
-    RTStack.PreviousFrame (here, f); (* skip self *)
-    LOOP
-      IF (f.pc = NIL) THEN
-        (* we're at the end of the stack (or we got lost along the way!) *)
-        InvokeBackstop (act, raises := FALSE);
-      END;
-
-      IF f.lsda # NIL THEN
-        (* scan the dwarf eh scopes found by the unwinder *)
-        scan := RTEHScan.ScanEHTable(f, act.exception.uid);
-        IF scan THEN
-          excRef := NEW(REF RaiseActivation);
-          excRef^ := act;
-          ResumeRaise (excRef^)
-        END;
-      END;
-
-      (* try the previous frame *)
-      RTStack.PreviousFrame (f, f);
-    END; (* loop *)
+    copy^ := act;
+    RTStack.ThrowM3Exc (InFlight (ADR (copy^)));
+    (* ThrowM3Exc never returns; this is an unreachable safety net. *)
+    InvokeBackstop (act, raises := FALSE);
   END Raise;
 
 PROCEDURE ResumeRaise (VAR a: RaiseActivation) RAISES ANY =
-  VAR
-    here, f: RTStack.Frame;
-    scan : BOOLEAN;
   BEGIN
     IF DEBUG THEN
       PutExcept ("RERAISE", a);
       PrintStack (a.exception.uid);
     END;
-
-    RTStack.CurrentFrame (here);
-    RTStack.PreviousFrame (here, f); (* skip self *)
-    LOOP
-      IF (f.pc = NIL) THEN
-        (* we're at the end of the stack (most likely unhandled exception) *)
-        InvokeBackstop (a, raises := FALSE);
-      END;
-
-      IF f.lsda # NIL THEN
-        (* scan the dwarf eh scopes found by the unwinder *)
-        scan := RTEHScan.ScanEHTable(f, a.exception.uid);
-        IF scan THEN
-          (* landingpad set in scan *)
-          f.excRef := ADR(a);
-          RTStack.Unwind (f);
-          RTError.MsgPC (LOOPHOLE (f.pc, INTEGER), "Unwind returned!");
-          RAISE OUCH;
-        END;
-      END;
-
-      (* try the previous frame *)
-      RTStack.PreviousFrame (f, f);
-    END;
+    (* Re-throw via native C++ so the unwinder dispatches to the correct
+       enclosing TRY/EXCEPT or TRY/FINALLY handler.  'a' is the heap copy a
+       landing pad caught (Raise), which its handler's frame holds. *)
+    RTStack.ThrowM3Exc (InFlight (ADR (a)));
+    (* ThrowM3Exc never returns; this is an unreachable safety net. *)
+    InvokeBackstop (a, raises := FALSE);
   END ResumeRaise;
 
 
 (*----------------------------------------------------------- diagnostics ---*)
 
+(*
 VAR NoName := ARRAY [0..15] OF CHAR {'s','t','a','t','i','c',' ',
                                      'p','r','o','c','e','d','u','r','e'};
+*)
 
 PROCEDURE DumpStack () =
   BEGIN
+    (* As under ex_frame, the stack dump is a diagnostic aid, off unless
+       @M3stackdump or @M3debugex is given. *)
+    IF NOT DEBUG AND NOT dump_enabled THEN RETURN END;
     PrintStack(0);
   END DumpStack;
 
@@ -113,37 +107,47 @@ PROCEDURE PrintStack (uid : INTEGER) =
   VAR
     here, f: RTStack.Frame;
     name: RTProcedureSRC.Name;
-    scan : BOOLEAN;
   BEGIN
-    IF NOT DEBUG AND NOT dump_enabled THEN RETURN; END;
-
+    IF NOT RTStack.Has_walker () THEN
+      (* Raising needs no stack walker (a raise is a C++ throw); only this
+         dump does, and this target has none. *)
+      RTIO.PutText ("(no stack dump: this target has no stack walker)\n");
+      RTIO.Flush ();
+      RETURN;
+    END;
     RTOS.LockHeap (); (* disable thread switching... (you wish!) *)
 
     RTIO.PutText ("------------------------- STACK DUMP ---------------------------\n");
-    RTIO.PutText ("----PC----      ----SP----  \n");
+    RTIO.PutText ("----PC----      ----SP----      --------Procedure--------\n");
 
     RTStack.CurrentFrame (here);
     RTStack.PreviousFrame (here, f); (* skip self *)
 
     WHILE (f.pc # NIL) DO
 
-      IF f.lsda # NIL THEN
-        (* scan the dwarf eh scopes found by the unwinder *)
-        scan := RTEHScan.ScanEHTable(f, uid);
-        RTIO.PutText ("\n");
+      IF uid # 0 THEN
+      (* fixme - scan and print the dwarf eh scopes found by the unwinder
+        IF f.lsda # NIL THEN
+        END; *)
       END;
 
       (* print the procedure's frame *)
+      (* This is only approximate. The pc will be the one after the call that
+         results in the chain leading to crash (which prints this trace).
+         And call instructions can vary in size. *)
       RTIO.PutAddr (f.pc - CallInstructionSize, 10);
       RTIO.PutText ("  ");
       RTIO.PutAddr (f.sp, 10);
 
       name := RTStack.ProcName (f);
+      RTIO.PutText ("  [");
       IF (name # NIL)
-        AND Cstring.memcmp (name, ADR(NoName), NUMBER(NoName)) # 0 THEN
-        RTIO.PutText ("  [");  RTIO.PutString (name);  RTIO.PutText ("]");
+        (* not sure why they were checking for "static procedure" probably
+           an artifact of an old architecture/os *)
+        (* AND Cstring.memcmp (name, ADR(NoName), NUMBER(NoName)) # 0 *) THEN
+        RTIO.PutString (name);
       END;
-      RTIO.PutText ("\n");
+      RTIO.PutText ("]\n");
 
       (* try the previous frame *)
       RTStack.PreviousFrame (f, f);
@@ -180,7 +184,7 @@ PROCEDURE PutExcept (tag: TEXT;  READONLY a: RaiseActivation) =
   END PutExcept;
 
 BEGIN
-  dump_enabled := RTParams.IsPresent ("stackdump");
   DEBUG := RTParams.IsPresent ("debugex");
-  <*ASSERT RTStack.Has_walker*>
+  dump_enabled := RTParams.IsPresent ("stackdump");
+  RTStack.InstallTerminateHandler ();
 END RTExStack.

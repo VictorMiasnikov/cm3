@@ -34,6 +34,7 @@
 #include <malloc.h>
 #include <setjmp.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 
@@ -68,26 +69,30 @@ extern "C" {
 /*-------------------------------------------------------------------------*/
 /* context */
 
-#if defined(_ARM_) || defined(_ARM64_) || defined(_ARM64EC_)
+#if defined(_ARM_) || defined(_ARM64_)
 #define STACK_REGISTER Sp
-#elif defined(_AMD64_)
+#define PC_REGISTER Pc
+#elif defined(_AMD64_) || defined(_ARM64EC_)
 #define STACK_REGISTER Rsp
+#define PC_REGISTER Rip
 #elif defined(_X86_)
 #define STACK_REGISTER Esp
+#define PC_REGISTER Eip
 #elif defined(_IA64_)
 #define STACK_REGISTER Rsp
+#define PC_REGISTER StIIP
 #else
 #error unknown architecture
 #endif
 
-void* __cdecl ThreadWin32__StackPointerFromContext(CONTEXT* context)
+void* ThreadWin32__StackPointerFromContext(CONTEXT* context)
 {
   assert(context);
   assert(context->STACK_REGISTER);
   return (void*)context->STACK_REGISTER;
 }
 
-PCONTEXT __cdecl ThreadWin32__NewContext(void)
+PCONTEXT ThreadWin32__NewContext(void)
 {
     /* 0x300 to workaround Windows 7 pre-SP1 bug
        GetThreadContext fails when using pageheap due to buffer overrun */
@@ -95,23 +100,203 @@ PCONTEXT __cdecl ThreadWin32__NewContext(void)
         CONTEXT a;
         unsigned char b[0x300];
     } CONTEXT300;
-    PCONTEXT context = (PCONTEXT)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CONTEXT300));
-    if (context)
+    /* PCONTEXT context = (PCONTEXT)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CONTEXT300)); */
+    PCONTEXT context = (PCONTEXT)_aligned_malloc( sizeof(CONTEXT300), 64);
+    if (context) {
+        ZeroMemory(context, sizeof(CONTEXT300));
+        /* VVM: This is do not need
+        context->ContextFlags = (CONTEXT_ALL | CONTEXT_XSTATE);
+        */
         context->ContextFlags = (CONTEXT_CONTROL | CONTEXT_INTEGER);
+
+    };
     return context;
 }
 
-void __cdecl ThreadWin32__DeleteContext(void** p)
+/* The registers of a suspended thread, for the collector (#1742).
+
+   A 32-bit thread under WOW64 can be stopped while it runs WOW64's 64-bit
+   code, for instance on its way into a system call after it has left
+   32-bit code but before its 32-bit registers have been saved.
+   GetThreadContext then returns the 32-bit registers saved the previous
+   time: a traced reference that the thread holds only in EBX, ESI, EDI or
+   EBP is missed, and the collector moves or frees its referent.
+
+   With CONTEXT_EXCEPTION_REQUEST, Windows says whether the context can be
+   trusted: it sets CONTEXT_EXCEPTION_REPORTING, and also
+   CONTEXT_EXCEPTION_ACTIVE when the thread was stopped in such a place.
+   In 1.77 million suspensions of a thread calling SetEvent in a loop
+   (Windows 11, x64), 23,076 contexts were stale, and every one came with
+   CONTEXT_EXCEPTION_ACTIVE; with CONTEXT_SERVICE_ACTIVE alone (in a
+   system call, including a thread blocked in one indefinitely) or no flag
+   (in 32-bit code) the registers were current.  So the collector resumes
+   a thread stopped with CONTEXT_EXCEPTION_ACTIVE and tries again, as it
+   does for one that is allocating (SuspendOthers).  The stale registers
+   are not on the thread's 32-bit stack either, so scanning more of the
+   stack would not find them.
+
+   ContextFlags is set for every call: GetThreadContext writes it back. */
+
+BOOL ThreadWin32__GetContext(HANDLE thread, CONTEXT* context)
+{
+    /* Only WOW64 gives stale registers, so the flag is asked for only on
+       x86.  Elsewhere it would add a retry that nothing needs, and a
+       thread that stayed in exception dispatch (under a debugger, say)
+       could keep the collector retrying. */
+    context->ContextFlags = (CONTEXT_CONTROL | CONTEXT_INTEGER
+#ifdef _X86_
+                             | CONTEXT_EXCEPTION_REQUEST
+#endif
+                             );
+    return GetThreadContext(thread, context);
+}
+
+/* Whether the registers from ThreadWin32__GetContext are the thread's
+   current ones (see above). */
+
+BOOL ThreadWin32__ContextIsCurrent(CONTEXT* context)
+{
+    const DWORD stale = CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE;
+    return (context->ContextFlags & stale) != stale;
+}
+
+void ThreadWin32__DeleteContext(void** p)
 {
 	void* q = *p;
 	*p = 0;
-    HeapFree(GetProcessHeap(), 0, q);
+    /* HeapFree(GetProcessHeap(), 0, q); */
+    _aligned_free(q);
 }
 
 /*-------------------------------------------------------------------------*/
 /* process stopped and live stack and registers (garbage collection) */
- 
-void __cdecl ThreadWin32__ProcessStopped(
+
+/* A thread can be stopped while its stack is growing: its stack pointer
+   has already moved into the guard page below the committed stack, but it
+   has not yet touched that page.  Reading the page from the collector would
+   raise the guard-page exception in the collector's thread, and would also
+   disarm the guard, so the stopped thread's stack could no longer grow
+   (#1287).  An armed guard page has never been written, so it holds nothing
+   to scan: start above it.
+
+   Return the first address at or above top that is not in a guard page. */
+
+static char* ThreadWin32__SkipGuardPages(char* top, char* stackEnd)
+{
+  MEMORY_BASIC_INFORMATION info = { 0 };
+
+  while (top < stackEnd)
+  {
+    ZeroMemory(&info, sizeof(info));
+    if (VirtualQuery(top, &info, sizeof(info)) == 0
+        || info.State != MEM_COMMIT
+        || (info.Protect & PAGE_GUARD) == 0)
+      break;
+    top = (char*)info.BaseAddress + info.RegionSize;
+  }
+  return (top < stackEnd) ? top : stackEnd;
+}
+
+/* Check that a stopped thread's stack, from where the scan starts up to
+   stackEnd, is committed memory of that thread's stack.  If not, describe
+   what was found and abort, instead of faulting inside NoteStackLocations
+   with no clue why. */
+
+static void ThreadWin32__PutText(char** out, const char* s)
+{
+  while (*s)
+    *(*out)++ = *s++;
+}
+
+static void ThreadWin32__PutHex(char** out, UINT_PTR v)
+{
+  int i = { 0 };
+  ThreadWin32__PutText(out, "0x");
+  for (i = (int)sizeof(v) * 8 - 4; i >= 0; i -= 4)
+    *(*out)++ = "0123456789abcdef"[(v >> i) & 15];
+}
+
+static void ThreadWin32__PutField(char** out, const char* name, UINT_PTR v)
+{
+  ThreadWin32__PutText(out, name);
+  ThreadWin32__PutHex(out, v);
+}
+
+static void ThreadWin32__CheckStackRange(
+    char* stackStart,
+    char* stackEnd,
+    char* top,
+    CONTEXT* context)
+{
+  const char* problem = { 0 };
+  char* a = top;
+  MEMORY_BASIC_INFORMATION info = { 0 };
+  char buffer[1024] = { 0 };
+  char* out = buffer;
+  DWORD length = { 0 };
+
+  if (top < stackStart || top > stackEnd)
+    problem = "stack pointer is outside the thread's stack";
+  else
+  {
+    while (a < stackEnd)
+    {
+      ZeroMemory(&info, sizeof(info));
+      if (VirtualQuery(a, &info, sizeof(info)) == 0)
+      {
+        problem = "VirtualQuery failed";
+        break;
+      }
+      if (info.State != MEM_COMMIT)
+      {
+        problem = "range includes uncommitted memory";
+        break;
+      }
+      if (info.Protect & (PAGE_GUARD | PAGE_NOACCESS))
+      {
+        problem = "range includes a guard or no-access page";
+        break;
+      }
+      a = (char*)info.BaseAddress + info.RegionSize;
+    }
+  }
+  if (!problem)
+    return;
+
+  ThreadWin32__PutText(&out, "\n*** ThreadWin32: bad stack range for a stopped thread: ");
+  ThreadWin32__PutText(&out, problem);
+  ThreadWin32__PutField(&out, "\n***   sp ", (UINT_PTR)context->STACK_REGISTER);
+  ThreadWin32__PutField(&out, " scan from ", (UINT_PTR)top);
+  ThreadWin32__PutField(&out, " pc ", (UINT_PTR)context->PC_REGISTER);
+  ThreadWin32__PutField(&out, " ContextFlags ", (UINT_PTR)context->ContextFlags);
+  ThreadWin32__PutField(&out, "\n***   stackStart ", (UINT_PTR)stackStart);
+  ThreadWin32__PutField(&out, " stackEnd ", (UINT_PTR)stackEnd);
+  ThreadWin32__PutField(&out, " collector thread ", (UINT_PTR)GetCurrentThreadId());
+  if (top >= stackStart && top <= stackEnd)
+  {
+    ThreadWin32__PutField(&out, "\n***   region at ", (UINT_PTR)a);
+    ThreadWin32__PutField(&out, ": base ", (UINT_PTR)info.BaseAddress);
+    ThreadWin32__PutField(&out, " size ", (UINT_PTR)info.RegionSize);
+    ThreadWin32__PutField(&out, " allocation ", (UINT_PTR)info.AllocationBase);
+    ThreadWin32__PutField(&out, " state ", (UINT_PTR)info.State);
+    ThreadWin32__PutField(&out, " protect ", (UINT_PTR)info.Protect);
+  }
+  else
+  {
+    ZeroMemory(&info, sizeof(info));
+    VirtualQuery(top, &info, sizeof(info));
+    ThreadWin32__PutField(&out, "\n***   region at sp: base ", (UINT_PTR)info.BaseAddress);
+    ThreadWin32__PutField(&out, " size ", (UINT_PTR)info.RegionSize);
+    ThreadWin32__PutField(&out, " allocation ", (UINT_PTR)info.AllocationBase);
+    ThreadWin32__PutField(&out, " state ", (UINT_PTR)info.State);
+    ThreadWin32__PutField(&out, " protect ", (UINT_PTR)info.Protect);
+  }
+  ThreadWin32__PutText(&out, "\n");
+  WriteFile(GetStdHandle(STD_ERROR_HANDLE), buffer, (DWORD)(out - buffer), &length, 0);
+  abort();
+}
+
+void ThreadWin32__ProcessStopped(
     char* stackStart,
     char* stackEnd,
     CONTEXT* context,
@@ -135,6 +320,9 @@ void __cdecl ThreadWin32__ProcessStopped(
   top = (char*)context->STACK_REGISTER;
   assert(top <= stackEnd);
   assert(top);
+  if (top >= stackStart)
+    top = ThreadWin32__SkipGuardPages(top, stackEnd);
+  ThreadWin32__CheckStackRange(stackStart, stackEnd, top, context);
   assertReadable = *(volatile char*)(stackEnd - 1);
   p(top, stackEnd);
 
@@ -155,7 +343,7 @@ void __cdecl ThreadWin32__ProcessStopped(
 #endif
 }
 
-void __cdecl ThreadWin32__ProcessLive(char *bottom, void (*p)(void *start, void *limit))
+void ThreadWin32__ProcessLive(char *bottom, void (*p)(void *start, void *limit))
 {
   // Wrap in struct to avoid warning about taking address of array.
   struct {
@@ -199,6 +387,7 @@ CRITICAL_SECTION ThreadWin32__slotLock;     /* global lock for thread slots tabl
 CRITICAL_SECTION ThreadWin32__heapLock;
 CRITICAL_SECTION ThreadWin32__perfLock;
 CRITICAL_SECTION ThreadWin32__initLock;
+CRITICAL_SECTION ThreadWin32__joinLock;     /* the lock of every T's join Condition */
 
 EXTERN_CONST DWORD ThreadWin32__TLS_OUT_OF_INDEXES = TLS_OUT_OF_INDEXES;
 EXTERN_CONST DWORD ThreadWin32__WAIT_OBJECT_0 = WAIT_OBJECT_0;
@@ -216,7 +405,6 @@ EXTERN_CONST DWORD ThreadWin32__INFINITE = INFINITE;
  */
 
 PCRITICAL_SECTION
-__cdecl
 ThreadWin32__NewCriticalSection(void)
 {
     PCRITICAL_SECTION p = (PCRITICAL_SECTION)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*p));
@@ -226,7 +414,6 @@ ThreadWin32__NewCriticalSection(void)
 }
 
 void
-__cdecl
 ThreadWin32__DelCriticalSection(
     PCRITICAL_SECTION * a
     )
@@ -242,8 +429,22 @@ ThreadWin32__DelCriticalSection(
 
 #endif
 
+/* A thread that has made no GDI or USER call is not a GUI thread and has
+ * no GDI batch to flush.  Calling GdiFlush would make it a GUI thread
+ * (a win32k system call converts the caller), and a GUI thread is much
+ * slower to exit: with Join returning once the closure has returned, a
+ * loop of Fork and Join then ran ahead of the exiting threads, and
+ * thousands piled up (on I386, until Fork failed).  IsGUIThread(FALSE)
+ * only reads the thread's state. */
 void
 __cdecl
+ThreadWin32__GdiFlushIfGUI(void)
+{
+    if (IsGUIThread(FALSE))
+        GdiFlush();
+}
+
+void
 ThreadWin32__GetStackBounds(
     PBYTE* start,
     PBYTE* end
@@ -256,7 +457,7 @@ ThreadWin32__GetStackBounds(
 }
 
 #if 0
-void __cdecl ThreadWin32__Cleanup(void)
+void ThreadWin32__Cleanup(void)
 {
     DeleteCriticalSection(&ThreadWin32__activeLock);
     DeleteCriticalSection(&ThreadWin32__heapLock);

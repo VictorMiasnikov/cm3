@@ -16,7 +16,9 @@ readonly proc NormalizeString (String) is
   % And *.build says "aborted", in some fashion.
   % Remove these.
   %
-  local StackTraceMarker = "\nStack trace:\n   FP         PC      Procedure\n---------  ---------  -------------------------------\n 0x"
+  % (Without the first frame's " 0x": RTIO.PutAddr pads to 9 columns, so
+  % a 9-character address such as 0x10ffbfc has no leading space.)
+  local StackTraceMarker = "\nStack trace:\n   FP         PC      Procedure\n---------  ---------  -------------------------------\n"
   local StackTracePosition = pos (String, StackTraceMarker)
   if not equal (StackTracePosition, "-1")
     String = sub (String, 0, StackTracePosition) & "\n"
@@ -95,15 +97,35 @@ readonly proc RunTest () is
     runopts = ""
   end
   %write ("runopts = " & runopts & EOL)
+  if defined ("NORUN")
+    % The c tests: compile everything, into a library rather than a
+    % program, since they are fragments (some have no Main, some only
+    % interfaces, some programs never end, e.g. c018's loops).  c_test
+    % passes -skiplink, so the library is not archived either.
+    if not M3TestsRoot
+      library("ctest")
+    end
+    return
+  end
   if not M3TestsRoot
     program("pgm")
     local f = program_name ("pgm")
     if not stale (f, f)
+      % "./pgm" is not a command to Windows' cmd: there the program is
+      % run by its name ('.' is not recognized as an internal or external
+      % command, and p227, p228 and p229 never ran).
+      local prefix = ""
+      if equal (TARGET_OS, "NT")
+        prefix = "-" & f
+      else
+        prefix = "-." & SL & f
+      end
       if defined("MERGE_STDOUT_STDERR")
-        exec (M3TestsNoEcho () & "-." & SL & f & runopts & " >stdout.pgm.raw 2>&1")
+        exec (M3TestsNoEcho () & prefix & runopts & " >stdout.pgm.raw 2>&1")
         > "stderr.pgm" in write("") end
       else
-        exec (M3TestsNoEcho () & "-." & SL & f & runopts & " >stdout.pgm.raw 2>stderr.pgm.raw")
+        %exec (M3TestsNoEcho () & "-." & SL & f & runopts & " >stdout.pgm.raw 2>stderr.pgm.raw")
+        exec (M3TestsNoEcho () & prefix & runopts & " >stdout.pgm.raw 2>stderr.pgm.raw")
         NormalizeFile ("stderr.pgm")
       end
       NormalizeFile ("stdout.pgm")

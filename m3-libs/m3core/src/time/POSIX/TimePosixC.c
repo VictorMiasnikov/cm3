@@ -3,8 +3,17 @@
 /* See the file COPYRIGHT for a full description.           */
 
 /*
-Modula-3 Time.T is LONGREAL aka double counting seconds.
-We use gettimeofday() which returns seconds and microseconds.
+Modula-3 Time.T is LONGREAL aka double counting seconds since 1970.
+
+Now reads clock_gettime(CLOCK_REALTIME), which returns seconds and
+nanoseconds, where CLOCK_REALTIME exists (every current POSIX target);
+otherwise gettimeofday, which returns microseconds (#1666).
+
+Time.T cannot hold nanoseconds: at today's epoch (about 2^31 s) a double
+resolves about 2^-22 s, a quarter of a microsecond.  Grain is therefore
+the coarser of the clock's resolution (clock_getres) and the spacing of
+doubles near Now, so that, as Time.i3 requires, two different values of
+Now differ by at least Grain.
 */
 
 #ifndef INCLUDED_M3CORE_H
@@ -22,6 +31,42 @@ extern "C" {
 #define MILLION (THOUSAND * THOUSAND)
 #define BILLION (THOUSAND * MILLION)
 
+#if defined(CLOCK_REALTIME)
+
+static
+LONGREAL/*Time.T*/
+TimePosix__FromNanotime(const struct timespec* ts)
+{
+    return ((LONGREAL)ts->tv_sec) + ((LONGREAL)ts->tv_nsec) / (LONGREAL)BILLION;
+}
+
+LONGREAL/*Time.T*/
+TimePosix__Now(void)
+{
+    struct timespec ts;
+    int i;
+
+    ZERO_MEMORY(ts);
+    i = clock_gettime(CLOCK_REALTIME, &ts);
+    assert(i == 0);
+    return TimePosix__FromNanotime(&ts);
+}
+
+static
+LONGREAL/*Time.T*/
+ClockResolution(void)
+{
+    struct timespec res;
+    int i;
+
+    ZERO_MEMORY(res);
+    i = clock_getres(CLOCK_REALTIME, &res);
+    assert(i == 0);
+    return TimePosix__FromNanotime(&res);
+}
+
+#else /* no clock_gettime: gettimeofday */
+
 #ifdef _TIME64_T
 /* OSF/1 5.1 in particular */
 typedef struct timeval64 m3_timeval_t;
@@ -33,7 +78,6 @@ typedef struct timeval m3_timeval_t;
 
 static
 LONGREAL/*Time.T*/
-__cdecl
 TimePosix__FromMicrotime(const m3_timeval_t* tv)
 /* see also TimePosix__ToUtime */
 {
@@ -41,7 +85,6 @@ TimePosix__FromMicrotime(const m3_timeval_t* tv)
 }
 
 LONGREAL/*Time.T*/
-__cdecl
 TimePosix__Now(void)
 {
     m3_timeval_t tv;
@@ -53,82 +96,50 @@ TimePosix__Now(void)
     return TimePosix__FromMicrotime(&tv);
 }
 
-#if defined(__osf__) /* defined(CLOCK_HIGHRES) || defined(CLOCK_REALTIME) */
-
 static
 LONGREAL/*Time.T*/
-__cdecl
-TimePosix__FromNanotime(const struct timespec* tv)
+ClockResolution(void)
 {
-    return ((LONGREAL)tv->tv_sec) + ((LONGREAL)tv->tv_nsec) / (LONGREAL)BILLION;
+    return 1.0 / (LONGREAL)MILLION;
 }
 
-static
-LONGREAL/*Time.T*/
-__cdecl
-ComputeGrainViaClockGetRes(void)
-{
-    struct timespec res = { 0 };
-    int i = -1;
-#if defined(CLOCK_HIGHRES)
-    i = clock_getres(CLOCK_HIGHRES, &res);
-#elif defined(CLOCK_REALTIME)
-    i = clock_getres(CLOCK_REALTIME, &res);
-#else
-#error no CLOCK_HIGHRES or CLOCK_REALTIME
 #endif
-    assert(i == 0);
-    return TimePosix__FromNanotime(&res);
-}
-
-#else
 
 static
 LONGREAL/*Time.T*/
-ComputeGrainViaSamplingOnce(void)
+DoubleSpacingNearNow(void)
+/* The difference between Now and the next larger double: the smallest
+   difference two values of Now near the present can have.  volatile keeps
+   an x87 from comparing in extended precision. */
 {
-    /* Determine value of "Grain" experimentally.  Note that
-     * this will fail if this thread is descheduled for a tick during the
-     * loop below. Omitting volatile leads to the result is 0 on Cygwin if optimized.
-     */
-    volatile LONGREAL t0 = TimePosix__Now();
+    volatile LONGREAL now = TimePosix__Now();
+    volatile LONGREAL next;
+    LONGREAL spacing = 1.0 / (LONGREAL)BILLION;
+
     while (1)
     {
-        volatile LONGREAL t1 = TimePosix__Now();
-        if (t1 != t0)
-            return (t1 - t0);
+        next = now + spacing;
+        if (next != now)
+            return next - now;
+        spacing *= 2;
     }
 }
 
-static
 LONGREAL/*Time.T*/
-__cdecl
-ComputeGrainViaSampling(void)
-{
-    /* Compute a few and then takes the smallest value. */
-    LONGREAL a = ComputeGrainViaSamplingOnce();
-    LONGREAL b = ComputeGrainViaSamplingOnce();
-    LONGREAL c = ComputeGrainViaSamplingOnce();
-    a = (b < a ? b : a);
-    a = (c < a ? c : a);
-    return a;
-}
-
-#endif
-
-LONGREAL/*Time.T*/
-__cdecl
 TimePosix__ComputeGrain(void)
 {
-/* ComputeGrainViaSampling has a strong propensity to hang on OSF/1.
-   I don't know why. On other platforms, ComputeGrainViaClockGetRes and
-   ComputeGrainViaSampling vary by a lot.
-*/
-#if defined(__osf__) /* defined(CLOCK_HIGHRES) || defined(CLOCK_REALTIME) */
-  return ComputeGrainViaClockGetRes();
-#else
-  return ComputeGrainViaSampling();
-#endif
+    /* Two readings res apart round to doubles that can be one spacing
+       closer, so the clock contributes res - spacing; two different doubles
+       are at least one spacing apart. */
+    LONGREAL res = ClockResolution();
+    LONGREAL spacing = DoubleSpacingNearNow();
+    LONGREAL grain = res - spacing;
+
+    if (grain < spacing)
+        grain = spacing;
+    if (grain > 1.0)
+        grain = 1.0;
+    return grain;
 }
 
 #ifdef __cplusplus

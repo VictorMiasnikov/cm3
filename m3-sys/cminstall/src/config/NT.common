@@ -293,11 +293,14 @@ readonly LibPath      = { "MS" : "-libpath:", "GNU" : "-L"  }{LINKER}
 if FALSE % If you want a Unixy file names for Cygwin
 
 readonly TARGET_NAMING = {"WIN32" : "2", "POSIX" : "0" }{OS_TYPE}
+%
+% Through 5.12.2, Unix used _i.o/_m.o and Windows .io/.mo; all targets now append the object suffix to .i3/.m3.
+%
 %                                        object files       libraries
-%  0=Unix                          =>  .o   .io    .mo       libXX.a
-%  1=Unix with a grumpy C compiler =>  .o   _i.o   _m.o      libXX.a
-%  2=Windows NT or Windows 95      =>  .obj .io    .mo       XX.lib
-%  3=C++ backend with Automake     =>  .o   .i3.io .m3.o     libXX.a
+%  0=Unix                          =>  .o   .i3.o   .m3.o    libXX.a
+%  1=Unix with a grumpy C compiler =>  .o   .i3.o   .m3.o    libXX.a
+%  2=Windows                       =>  .obj .i3.obj .m3.obj  XX.lib
+%  3=C++ backend with Automake     =>  .o   .i3.o   .m3.o    libXX.a
 
 readonly LibOutPrefix = { "WIN32" : "",     "POSIX" : "lib" }{OS_TYPE} % aka TARGET_NAMING
 readonly LibOutSuffix = { "WIN32" : ".lib", "POSIX" : ".a"  }{OS_TYPE} % aka TARGET_NAMING
@@ -311,11 +314,21 @@ readonly FormatDll = { "WIN32" : "%s.dll", "POSIX" : "lib%s.so"}{OS_TYPE} % aka 
 end
 
 readonly TARGET_NAMING = "2"
+%
+% Through 5.12.2, Unix used _i.o/_m.o and Windows .io/.mo; all targets now append the object suffix to .i3/.m3.
+%
 %                                        object files       libraries
-%  0=Unix                          =>  .o   .io    .mo       libXX.a
-%  1=Unix with a grumpy C compiler =>  .o   _i.o   _m.o      libXX.a
-%  2=Windows NT or Windows 95      =>  .obj .io    .mo       XX.lib
-%  3=C++ backend with Automake     =>  .o   .i3.io .m3.o     libXX.a
+%  0=Unix                          =>  .o   .i3.o   .m3.o    libXX.a
+%  1=Unix with a grumpy C compiler =>  .o   .i3.o   .m3.o    libXX.a
+%  2=Windows                       =>  .obj .i3.obj .m3.obj  XX.lib
+%  3=C++ backend with Automake     =>  .o   .i3.o   .m3.o    libXX.a
+
+if defined ("SupportBulkC") % i.e. longer lived temporary files and new naming convention
+  M3_PARALLEL_BACK = 1 % bulk helps far more than parallel, and compile_c has internal parallelism
+  M3_COMPILE_C_BULK = TRUE
+else % older cm3
+  M3_COMPILE_C_BULK = FALSE
+end
 
 readonly LibOutPrefix = ""
 readonly LibOutSuffix = ".lib"
@@ -366,6 +379,11 @@ SYSTEM_LIBS_MS =
     "ODBC" : [LibIn("odbc32")],
     "OPENGL" : [LibIn("opengl32"), LibIn("glu32")],
     "TCP" : [ ],
+
+    % No libunwind on Windows.
+    % There is RtlVirtualUnwind and Cygwin libunwind but
+    % we only need to avoid error building m3core.
+    "UNWIND" : [ ],
 }
 
 %------------------------------------------------------------------------------
@@ -412,7 +430,8 @@ SYSTEM_LIBS_GNU =
               LibIn("ICE"),
               LibIn("X11") ],
 
-   "Z" : [ "-lz" ],
+    "Z" : [ "-lz" ],
+    "UNWIND" : [ ],
 }
 
 SYSTEM_LIBS = { "WIN32" : SYSTEM_LIBS_MS, "POSIX" : SYSTEM_LIBS_GNU }{OS_TYPE}
@@ -593,10 +612,6 @@ if not defined("llvmback_debug")
   llvmback_debug = ""
 end
 
-if not defined("llvmback_optimize")
-  llvmback_optimize = "-O2"
-end
-
 if not defined("llvmback_pic")
   llvmback_pic = "-relocation-model=pic"
 end
@@ -613,7 +628,7 @@ if not defined("llvm_backend")
       args += llvmback_pic
 
       if optimize
-          args += llvmback_optimize
+          args += m3back_optimize
       else
           args += "-O0"
       end
@@ -634,7 +649,7 @@ if not defined("llvm_opt")
 
   proc llvm_opt(source, outfile) is
 
-      local opt_ret = try_exec ("@opt", llvmback_optimize, source, "-o", outfile )
+      local opt_ret = try_exec ("@opt", m3back_optimize, source, "-o", outfile )
 
       return opt_ret
   end % proc llvm_opt
@@ -646,9 +661,15 @@ end % if not defined("llvm_opt")
 % is only called if your program or library explicitly includes C source
 % code, the system distributed by Critical Mass does not.
 
-proc compile_c_ms(source, object, options, optimize, debug) is
-    local args =
-    [
+% This is a hash to deduplicate because some files are requested to be compiled multiple times.
+% That is another optimization of bulk compilation, such files are only compiled once.
+g_sources = { }
+g_compile_options = { } % hash to dedup
+g_optimize = FALSE
+g_debug = FALSE
+
+proc compile_c_ms_internal (options, optimize, debug) is
+    local args = [ "@cl.exe",
 % Be quiet. Remove this if response file are used, since it
 % inhibits the compiler dumping the response file, which is useful
 % in any log.
@@ -662,17 +683,75 @@ proc compile_c_ms(source, object, options, optimize, debug) is
 % Let the linker remove unused functions. Most build systems do this most of the time.
 %
         SeparateFunctions,
-        options
+        "-c",  % compile only, do not link
+        "-MP", % multiprocessor helps by about 2x, running compiler once for all files helps more
+        escape(subst_chars(options, "\\", "/"))
     ]
 
     % Put type information in .objs/.libs instead of shared in vc80.pdb, etc.
     % vc80.pdb can be renamed with /Fd, we'd need the target name.
-    % This is bigger/slower but has advantages too.
-    % Debug information does not inhibit optimization so always generate it.
+    % -Z7 is bigger/slower but has advantages too, in terms of determinism
+    % and ability to copy objs/libs to other machines, i.e. without the pdb.
     %
-    args += ["-Z7"]
+    % Debug information does not inhibit optimization, so it is generated
+    % unless -g0 turns it off (m3_debug).
+    %
+    if debug
+        args += ["-Z7"]
+    end
 
-    args += ["-TP"] % compile as C++
+    % Do not optimize away frame pointers where applicable.
+    % This is "necessary" for RTStackC.c.
+    % Not really necessary, but to avoid missing frames and pass tests,
+    % and allow fast stack walk to work, again, without missing frames.
+    % See m3_unwind_arm64_fast in m3unwind*
+    %
+    % On 32bit x86 this costs a scarce register. Integrated backend always spends it.
+    % On 64bit x86 this does nothing but it would be nice.
+    % On ARM64 this costs a readily available register, is ABI-mandated but optional in compiler (!).
+    % On ARM64EC, Modula-3 not supported.
+    % On historical NT MIPS Alpha PowerPC ARM32 unknown but registers were plentiful.
+    %
+    args += ["-Oy-"]
+
+    %
+    % Older compilers output C that is not correct C++.
+    % Specifically alloca is declared but not as extern "C" so link fails.
+    % i.e. for ex_frame's jmpbuf, which ought to be implemented
+    % more efficiently without alloca.
+    %
+    % Older compilers do not need C++ exception handling.
+    %
+    % Older compilers do not disable error for function not returning value,
+    % i.e. functions that always throw.
+    %
+    % Ideally we would probe for each behavior.
+    % Including if C++ compiler accepts -wd4716.
+    %
+    % Older compilers should come with their own configuration perhaps.
+    %
+    % Current compilers output .cpp instead of .c, so -TP is redundant.
+    % -EHs would therefore be a no-op, in .c files.
+    %
+    % That is, -TP only makes a difference for hand written C/C++ in m3core and
+    % elsewhere in the Modula-3 system. And does not likely matter -- does not
+    % have a significant good or bad impact. The code is almost all valid C
+    % with the same meaning if interpreted as C++ or not.
+    % An exception is RTExStackImpl.h that has throw so needs to be C++.
+    % cpp_source handles this, wrapping it in RTExStackCpp.cpp.
+    %
+    % args += ["-TP"] % compile as C++
+    args += ["-EHs"] % with exception handling support
+
+    % C4717, "recursive on all control paths, function will cause runtime
+    % stack overflow": a warning about the Modula-3 program, given in
+    % terms of the generated C and a function name the programmer did not
+    % write.  m3tests c027 and c136 recurse so on purpose.
+    args += ["-wd4717"]
+
+    if defined ("M3BOOT2")
+      args += ["-wd4716"] % error C4716: 'FloatMode__GetBehavior': must return a value
+    end
 
     if USE_MSVCRT
         % Use msvcrt.lib and define _MT and _DLL.
@@ -686,17 +765,87 @@ proc compile_c_ms(source, object, options, optimize, debug) is
     if optimize
         args += "-Ox"
     end
+
     args += "-Oi"
 
-    local readonly Command = ["cl.exe", escape(subst_chars(args, "\\", "/")), "-c", escape(source), "-Fo" & object]
-    local ret = try_exec("@" & Command)
+    return args
+end
 
-    if not equal(ret, 0) and equal(source, "_m3main.c")
-        % for _m3main.c, try also as C instead of C++ for older cm3
-        ret = try_exec("@" & Command, "-TC")
+proc compile_c_ms_flush(target) is
+  if equal (g_sources & "", "")
+    return 0
+  end
+  % write ("bulk compiling C/C++\n") % This also upsets m3tests.
+  %
+  % When the compiler is given multiple files, it outputs more that is a little noisy,
+  % and upsets tests. This output is the leaf file name of everything compiled
+  % and the string "Generating Code..."
+  %
+  % We can just about win with
+  % cl -nolog @response | findstr /b /e /v /g:response
+  %
+  % This misses two pieces:
+  %  response has paths like ../src/foo.c, though not much in tests (deliberate shortage of hand written C/C++)
+  %  "Generating Code..." (every few files, does not always occur)
+  %
+  % We could make that file instead.
+  % Here we redirect to a log and upon error, dump it.
+  % Findstr is still useful to trim that.
+  %
+  % Retry would also be reasonable. Especially if we could limit it to the failed cases.
+  % Note that errors in generated .c are rare, due to m3back/M3C.m3 bugs.
+  % Hand written .c is rare also, therefore rarely has errors, but designs that favor/assume
+  % success are bound to fail or give non-detail results in the inevitably common failing cases.
+  %
+  % Findstr on "Generating Code..." is a good idea also, for that specific string,
+  % and given lack of hand written C, nearly reaches goals of tests passing and light output.
+  %
+  % Spending a process is unfortunate, so is saving the log upon success.
+  %
+  local args = compile_c_ms_internal (g_compile_options, g_optimize, g_debug)
+
+  % Fault injection.
+  % Fault injection can/should also be done in hand written .c e.g. in m3core.
+  % exec ("@echo>>Text.i3.cpp")
+
+  local response_file = GetResponseFileName ()
+  local ret = try_exec(args, WriteResponseFile2 (response_file, subst_chars (g_sources, " ", "\n") & "\n"), ">cl.log")
+  if not equal (ret, 0)
+    % Possibly better, simpler, will not miss anything: exec ("@type cl.log")
+    exec ("@findstr /b /e /v /g:" & response_file & " cl.log")
+    error ("C/C++ compiler failed => not building:" & target)
+  end
+  g_sources = { }
+  return ret
+end
+
+proc compile_c_ms(source, object, options, optimize, debug) is
+
+    source = subst_chars (source, "\\", "/")
+
+    % Save globals for later bulk compilation.
+    g_optimize = optimize
+    g_debug = debug
+
+    % Build common command line.
+    local args = compile_c_ms_internal (options, optimize, debug)
+
+    if not M3_COMPILE_C_BULK
+      local Command = [args, source, "-Fo" & object]
+      local ret = try_exec (Command)
+      return ret
     end
 
-    return ret
+    % Defer compile we can run compiler just once, which is much faster.
+
+    g_sources {source} = source
+
+    % Accumulate all options across all files, which is a little imprecise but OK.
+    %
+    if not equal (options, [ ])
+      g_compile_options {options} = options
+    end
+    return 0
 end
 
 %------------------------------------------------------------------------------
@@ -714,7 +863,10 @@ proc compile_c_gnu(source, object, options, optimize, debug) is
     if M3_PROFILING
         args += "-pg"
     end
-    return try_exec("@g++", "-g", escape(subst_chars(args, "\\", "/")), "-c", subst_chars(source, "\\", "/"), "-o", object)
+    if debug
+        args += "-g"
+    end
+    return try_exec("@g++", escape(subst_chars(args, "\\", "/")), "-c", subst_chars(source, "\\", "/"), "-o", object)
 end
 
 proc compile_c(source, object, options, optimize, debug) is
@@ -748,7 +900,7 @@ end
 %------------------------------------------------------------------------------
 
 %
-% Quake can't do math, or generate unique temp files,
+% Quake cannot do math, or historically generate unique enough temp files,
 % at least not that it cleans up.
 %
 % Uniqueness is not critical here, it is merely useful
@@ -772,8 +924,8 @@ readonly proc GetResponseFileName() is
 end
 
 %
-% mklib wants newlines, so a direct write doesn't work
-% I couldn't get anything with write to work, nothing would handle
+% mklib wants newlines, so a direct write does not work.
+% I could not get anything with write to work, nothing would handle
 % plain parameters and lists
 %
 readonly proc WriteResponseFile(File, Divider, Args) is
@@ -801,6 +953,14 @@ readonly proc WriteResponseFile(File, Divider, Args) is
     return "@" & File
 end
 
+readonly proc WriteResponseFile2(File, Args) is
+    > File & ".tmp" in
+        write(Args)
+    end
+    MoveFile(File & ".tmp", File)
+    return "@" & File
+end
+
 %------------------------------------------------------------------------------
 
 readonly proc ManifestTool(DllOrExe, ManifestFile, ResourceId) is
@@ -825,7 +985,7 @@ end
 
 %
 % Modula-3 has fixed sized buffers and fails assertions if we try
-% to give it more than 1k. This is lame.
+% to give it more than 1K. This is bad.
 %
 readonly proc EscapeList(List) is
     local Result = [ ]
@@ -851,23 +1011,37 @@ end
     %return ChoseFile([a, other])
 %end
 
-UseHand = LIB_INSTALL & SL & "hand" & Obj
-if not FileExists (UseHand)
+% hand, Uconstants and WinConstants are objects of m3core that every DLL
+% links statically: they define C data (the C constants Modula-3 imports,
+% m3_jmpbuf_size among them), and the .def that mklib writes exports only
+% functions.  m3core ships them to LIB_INSTALL.  Where m3core has been
+% built but not shipped, as when a package set is built in place
+% (do-cm3-min.py with overrides into the source tree), they are taken from
+% m3core's build directory under ROOT.  Without them every DLL that uses
+% such a constant fails to link (LNK2001 m3_jmpbuf_size).
+
+proc M3coreObject (name) is
+  local p = LIB_INSTALL & SL & name & Obj
+  if FileExists (p)
+    return p
+  end
+  if defined ("ROOT")
+    local bd = TARGET
+    if defined ("BUILD_DIR")
+      bd = BUILD_DIR
+    end
+    p = ROOT & SL & "m3-libs" & SL & "m3core" & SL & bd & SL & name & Obj
+    if FileExists (p)
+      return p
+    end
+  end
   % for bootstrapping
-  UseHand = ""
+  return ""
 end
 
-UseUconstants = LIB_INSTALL & SL & "Uconstants" & Obj
-if not FileExists (UseUconstants)
-  % for bootstrapping
-  UseUconstants = ""
-end
-
-UseWinConstants = LIB_INSTALL & SL & "WinConstants" & Obj
-if not FileExists (UseWinConstants)
-  % for bootstrapping
-  UseWinConstants = ""
-end
+UseHand = M3coreObject ("hand")
+UseUconstants = M3coreObject ("Uconstants")
+UseWinConstants = M3coreObject ("WinConstants")
 
 %--------------------------------------------------------- library creation ---
 % "make_lib" is called to combine a collection of object modules into
@@ -881,8 +1055,14 @@ end
 %
 
 proc make_dll_ms(options, objects, imported_libs, lib_file, def_file, dll_file, LinkResponseFile) is
+    if equal (dll_file, "m3core.dll")
+      UseHand = ""
+      UseUconstants = ""
+      UseWinConstants = ""
+    end
     return try_exec(
         "@link.exe",
+        "-nologo",  % no banner, and no echo of the response file
         WriteResponseFile(
             LinkResponseFile,
             " ",
@@ -955,6 +1135,13 @@ proc make_lib(lib, options, objects, imported_libs, shared) is
     local ShipUconstants = equal (lib, "m3core") and FileExists("Uconstants" & Obj)
     local ShipWinConstants = equal (lib, "m3core") and FileExists("WinConstants" & Obj)
 
+    if equal(C_COMPILER, "MS")
+      ret_code = compile_c_ms_flush (lib_file)
+      if not equal (ret_code, 0)
+        return ret_code
+      end
+    end
+
     if ShipHand or not shared
         UseHand = ""
     end
@@ -1010,8 +1197,8 @@ proc make_lib(lib, options, objects, imported_libs, shared) is
                     options,
                     objects,
                 ]))
-        if not equal(ret_code, 0) or not FileExists(lib_file)
-            error("library creation failed" & EOL)
+        if not equal(ret_code, 0)
+            error(".def creation failed" & EOL)
             if not equal(ret_code, 0)
                 return ret_code
             end
@@ -1022,7 +1209,8 @@ proc make_lib(lib, options, objects, imported_libs, shared) is
     % build static library without mklib
 
     delete_file (lib_file)
-    exec("link /lib /out:" & lib_file, arglist("@", [options, objects]))
+    % "@" and /nologo: no echo of the command, and no banner
+    exec("@link /lib /nologo /out:" & lib_file, arglist("@", [options, objects]))
 
     if not shared
         return 0
@@ -1054,6 +1242,11 @@ proc make_lib(lib, options, objects, imported_libs, shared) is
         end
 
         if not equal(ret_code, 0) or not FileExists(dll_file)
+            % The linker writes the import library before it fails.  Left
+            % behind, it is newer than the objects, and the next build takes
+            % the package for up to date and links nothing: it "succeeds"
+            % with no DLL.
+            DeleteFiles([lib_file, dll_file])
             error("dynamic link library creation failed" & EOL)
             if not equal(ret_code, 0)
                 return ret_code
@@ -1157,6 +1350,12 @@ m3_link_flags =
 %------------------------------------------------------------------------------
 
 proc m3_link_ms(prog, options, objects, imported_libs, shared, pgm_file, LinkResponseFile) is
+
+    local ret_code = compile_c_ms_flush (prog)
+    if not equal (ret_code, 0)
+      return ret_code
+    end
+
     local entry = ["-subsystem:console", "-entry:mainCRTStartup"]
     if defined("M3_WINDOWS_GUI")
         if M3_WINDOWS_GUI
@@ -1166,6 +1365,7 @@ proc m3_link_ms(prog, options, objects, imported_libs, shared, pgm_file, LinkRes
 
     return try_exec(
         "@link",
+        "-nologo",  % no banner, and no echo of the response file
         WriteResponseFile(
             LinkResponseFile,
             " ",

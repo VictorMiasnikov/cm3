@@ -34,6 +34,7 @@ TYPE
            ident : T;
            local : BOOLEAN; (* as opposed to inherited *)
            used  : BOOLEAN;
+           declared : BOOLEAN := FALSE; (* link info generated, by Declare *)
            home  : Value.T; (* External.T that caused the import *)
          END;
 
@@ -55,8 +56,10 @@ REVEAL
           count  : INTEGER    := 0;
           idents : List       := NIL;
           hash   : HashTable  := NIL;
+          order  : REF ARRAY OF List := NIL;
           seq    : PersistentRevelationSeq.T := NIL;
-          (* The visible revelations are in the union of idents and hash
+          (* The visible revelations are in the union of idents and hash;
+           * order holds hash's, in declaration order, for the iterator.
            * seq is a temporary, placed here to reduce heap allocations.
            *)
         END;
@@ -66,9 +69,8 @@ TYPE
     cur       : List;
     set       : Set;
     next_list : List;
-    next_node : Node;
-    next_hash : INTEGER;
-    max_hash  : INTEGER;
+    next_ord  : INTEGER;
+    max_ord   : INTEGER;
   END;
 
 VAR top := NewSet (NIL);
@@ -156,7 +158,15 @@ PROCEDURE AddOne (t: T;  isLocal: BOOLEAN;  import: Value.T) =
   END AddOne;
 
 PROCEDURE TypeCheck (s: Set) =
-  VAR l: List;  save, n_buckets: INTEGER;  n: Node;
+  (* Revelations are checked in declaration order, not hash-bucket order.
+     The hash key is OpaqueType.UID, an M3ID number that depends on how
+     many identifiers were interned first (imports, compiler build), so
+     bucket order made diagnostics such as e020's mutually recursive
+     revelations come out differently from one environment to another. *)
+  VAR
+    l: List;  save, n_buckets: INTEGER;  n: Node;
+    bound: REF ARRAY OF List;  n_bound := 0;
+    keys : REF ARRAY OF Node;  n_keys  := 0;
   BEGIN
     IF (s.count <= 0) THEN RETURN END;
 
@@ -167,42 +177,36 @@ PROCEDURE TypeCheck (s: Set) =
     n_buckets := 2 * s.count;
     s.hash := NEW (HashTable, n_buckets);
     FOR i := 0 TO n_buckets - 1 DO s.hash[i] := NIL END;
+    bound := NEW (REF ARRAY OF List, s.count);
+    keys  := NEW (REF ARRAY OF Node, s.count);
 
-    (* bind the lhs qid's to types & map them into the hash table *)
+    (* bind the lhs qid's to types & map them into the hash table.
+       s.idents is newest-first, so bound[] and keys[] end up in reverse
+       declaration order; the loops below walk them backwards. *)
     WHILE (s.idents # NIL) DO
       l := s.idents;
       s.idents := l.next;
-      IF DoBind (l.ident) THEN HashInsert (s, l) END; 
-    END;
-
-    (* type check the lhs and rhs *)
-    FOR i := 0 TO n_buckets-1 DO
-      n := s.hash[i];
-      WHILE (n # NIL) DO
-        l := n.contents;
-        WHILE (l # NIL) DO DoCheck0 (l.ident); l := l.next;  END;
-        n := n.next;
+      IF DoBind (l.ident) THEN
+        n := NIL;
+        IF HashInsert (s, l, n) THEN
+          bound[n_bound] := l;  INC (n_bound);
+        END;
+        IF (n # NIL) THEN keys[n_keys] := n;  INC (n_keys) END;
       END;
     END;
 
+    (* the iterator's order: declaration order, not hash-bucket order *)
+    s.order := NEW (REF ARRAY OF List, n_bound);
+    FOR i := 0 TO n_bound-1 DO s.order[i] := bound[n_bound-1-i] END;
+
     (* type check the lhs and rhs *)
-    FOR i := 0 TO n_buckets-1 DO
-      n := s.hash[i];
-      WHILE (n # NIL) DO
-        l := n.contents;
-        WHILE (l # NIL) DO DoCheck (l.ident); l := l.next;  END;
-        n := n.next;
-      END;
-    END;
+    FOR i := n_bound-1 TO 0 BY -1 DO DoCheck0 (bound[i].ident) END;
+
+    (* type check the lhs and rhs *)
+    FOR i := n_bound-1 TO 0 BY -1 DO DoCheck (bound[i].ident) END;
 
     (* find the strongest revelation for each type *)
-    FOR i := 0 TO n_buckets-1 DO
-      n := s.hash [i];
-      WHILE (n # NIL) DO
-        Reduce (s, n.key);
-        n := n.next;
-      END;
-    END;
+    FOR i := n_keys-1 TO 0 BY -1 DO Reduce (s, keys[i].key) END;
 
     Scanner.offset := save;
   END TypeCheck;
@@ -227,7 +231,9 @@ PROCEDURE DoBind (t: T) : BOOLEAN (*Success*) =
     RETURN TRUE; 
   END DoBind;
 
-PROCEDURE HashInsert (s: Set;  l: List) =
+PROCEDURE HashInsert (s: Set;  l: List;  VAR(*OUT*) newNode: Node): BOOLEAN =
+  (* Returns FALSE if l duplicates a revelation already present.  Sets
+     newNode to the node created for l's type, if this call created one. *)
   VAR lhs := l.ident.lhs;
   VAR hsh := OpaqueType.UID (lhs) MOD NUMBER (s.hash^);
   VAR n   := s.hash [hsh];
@@ -239,6 +245,7 @@ PROCEDURE HashInsert (s: Set;  l: List) =
         (* we didn't find a node for this type *)
         n := NEW (Node, next := s.hash[hsh], key := lhs);
         s.hash [hsh] := n;
+        newNode := n;
         EXIT;
       END;
       IF Type.IsEqual (n.key, lhs, NIL) THEN EXIT END;
@@ -250,13 +257,14 @@ PROCEDURE HashInsert (s: Set;  l: List) =
        revelations to be inherited twice.  sigh. *)
     x := n.contents;
     WHILE (x # NIL) DO
-      IF (x.ident = l.ident) THEN (* drop 'l' on the floor *) RETURN END;
+      IF (x.ident = l.ident) THEN (* drop 'l' on the floor *) RETURN FALSE END;
       x := x.next;
     END;
 
     (* add 'l' to the list *)
     l.next := n.contents;
     n.contents := l;
+    RETURN TRUE;
   END HashInsert;
 
 PROCEDURE DoCheck0 (t: T) =
@@ -518,21 +526,30 @@ PROCEDURE Reuse (s: Set) =
     InitIterator (s, iter);
     WHILE Iterate (iter) DO
       iter.cur.used := FALSE;
+      iter.cur.declared := FALSE;
     END;
   END Reuse;
 
 PROCEDURE Declare (s: Set;  VAR full_info, partial_info: INTEGER) =
-  VAR l: List;  n_full, n_partial := 0;  iter: Iterator;
+  VAR l: List;  n_full, n_partial := 0;  iter: Iterator;  more: BOOLEAN;
   BEGIN
     (* generate the link info for the revelations defined or used here
-       and count the exported revelations *)
-    InitIterator (s, iter);
-    WHILE Iterate (iter) DO
-      l := iter.cur;
-      IF (l.used) OR (l.local) THEN
-        DeclareRevelation (l.ident, l.local, n_full, n_partial);
+       and count the exported revelations.  Declaring one can use another
+       (compiling an object type looks up its supertype's revelation), so
+       repeat until a pass declares none: otherwise a revelation first used
+       here is recorded only if the iteration happens to reach it later. *)
+    REPEAT
+      more := FALSE;
+      InitIterator (s, iter);
+      WHILE Iterate (iter) DO
+        l := iter.cur;
+        IF ((l.used) OR (l.local)) AND NOT l.declared THEN
+          l.declared := TRUE;
+          more := TRUE;
+          DeclareRevelation (l.ident, l.local, n_full, n_partial);
+        END;
       END;
-    END;
+    UNTIL NOT more;
 
     full_info := -1;
     partial_info := -1;
@@ -606,15 +623,21 @@ PROCEDURE DeclareRevelation (t: T;  exported: BOOLEAN;
     END;
   END DeclareRevelation;
 
+(* The iterator visits the unchecked revelations (idents), then the checked
+   ones in declaration order (order).  Not in hash-bucket order: the hash
+   key, OpaqueType.UID, is an M3ID number, which depends on how many
+   identifiers were interned before it (imports, the units compiled earlier
+   in the same run, the compiler's own build), so bucket order made the
+   order in which a unit declares its revelations, and hence its generated
+   code, depend on them. *)
 PROCEDURE InitIterator (s: Set;  VAR i: Iterator) =
   BEGIN
     i.cur       := NIL;
     i.set       := s;
     i.next_list := s.idents;
-    i.next_node := NIL;
-    i.next_hash := 0;
-    i.max_hash  := 0;
-    IF (s.hash # NIL) THEN i.max_hash := NUMBER (s.hash^); END;
+    i.next_ord  := 0;
+    i.max_ord   := 0;
+    IF (s.order # NIL) THEN i.max_ord := NUMBER (s.order^); END;
   END InitIterator;
 
 PROCEDURE Iterate (VAR i: Iterator): BOOLEAN =
@@ -624,16 +647,11 @@ PROCEDURE Iterate (VAR i: Iterator): BOOLEAN =
       i.next_list := i.next_list.next;
       RETURN TRUE;
     END;
-    IF (i.next_node # NIL) THEN
-      i.next_list := i.next_node.contents;
-      i.next_node := i.next_node.next;
-      RETURN Iterate (i);
+    IF (i.next_ord < i.max_ord) THEN
+      i.cur := i.set.order[i.next_ord];
+      INC (i.next_ord);
+      RETURN TRUE;
     END;
-    WHILE (i.next_hash < i.max_hash) AND (i.next_node = NIL) DO
-      i.next_node := i.set.hash[i.next_hash];
-      INC (i.next_hash);
-    END;
-    IF (i.next_node # NIL) THEN RETURN Iterate (i); END;
     i.cur := NIL;
     RETURN FALSE;
   END Iterate;

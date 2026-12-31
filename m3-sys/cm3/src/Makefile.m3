@@ -5,7 +5,7 @@ UNSAFE MODULE Makefile;
 
 IMPORT FS, M3File, M3Timers, OSError, Params, Process, Text, Thread, Wr;
 IMPORT Arg, M3Build, M3Options, M3Path, Msg, Utils, TextSeq, TextTextTbl;
-IMPORT MxConfig, Dirs, Version, M3toC, TextUtils;
+IMPORT MxConfig, Dirs, Version, M3toC, TextUtils, Quake, QMachine;
 
 TYPE
   NK = M3Path.Kind;
@@ -166,8 +166,7 @@ PROCEDURE ConvertOption (VAR s: State;  arg: TEXT;  arg_len: INTEGER)
              END;
 
     | 'c' => IF (arg_len = 2) THEN
-               Out (wr, "m3_compile_only ()");  ok := TRUE;
-               s.found_work := TRUE;
+               Out (wr, "M3_COMPILE_ONLY = TRUE");  ok := TRUE;
              ELSIF Text.Equal (arg, "-commands") THEN
                Msg.SetLevel (Msg.Level.Commands);  ok := TRUE;
                Out (wr, "m3_option (\"-commands\")");
@@ -561,11 +560,12 @@ PROCEDURE ScanCommandLine () : TextTextTbl.T RAISES {Wr.Failure, Thread.Alerted}
       IF Text.Length (arg) > 1 AND Text.GetChar (arg, 1) = '-' THEN
         arg := Text.Sub (arg, 1);
       END;
-      IF    Text.Equal (arg, "-?")         THEN  PrintHelp ();
-      ELSIF Text.Equal (arg, "-help")      THEN  PrintHelp ();
-      ELSIF Text.Equal (arg, "-config")    THEN  PrintVersion (TRUE);
-      ELSIF Text.Equal (arg, "-version")   THEN  PrintVersion (TRUE);
+      IF    Text.Equal (arg, "-?")         THEN  info := Info.Help;
+      ELSIF Text.Equal (arg, "-help")      THEN  info := Info.Help;
+      ELSIF Text.Equal (arg, "-config")    THEN  info := Info.Version;
+      ELSIF Text.Equal (arg, "-version")   THEN  info := Info.Version;
       END;
+      IF info # Info.None THEN EXIT END;
     END;
 
     FOR i := 1 TO Params.Count-1 DO
@@ -626,31 +626,36 @@ PROCEDURE SetMode (VAR got_mode: BOOLEAN;  mode: MM) =
     END;
   END SetMode;
 
-PROCEDURE PrintVersion (exit: BOOLEAN) =
-  VAR gitInfo := Version.GitInfo;
+PROCEDURE InfoRequested (): BOOLEAN =
   BEGIN
-    IF traceQuake THEN MxConfig.EnableQuakeTrace() END;
+    RETURN info # Info.None;
+  END InfoRequested;
+
+PROCEDURE StartInfo (mach: Quake.Machine;  config: TEXT) =
+  VAR gitInfo := Version.GitInfo;  m: QMachine.T := mach;
+  BEGIN
+    IF traceQuake THEN m.trace (TRUE) END;
     Msg.Out ("Critical Mass Modula-3 version ", Val("CM3_RELEASE"), Wr.EOL);
     gitInfo := TextUtils.Substitute(Version.GitInfo, "\n", "\n           ");
     gitInfo := TextUtils.SkipRight(gitInfo);
     Msg.Out ("  GitInfo: ", gitInfo, Wr.EOL);
     Msg.Out ("  last updated: ", Val("CM3_CHANGED"), Wr.EOL);
     Msg.Out ("  compiled: ", Val("CM3_COMPILED"), Wr.EOL);
-    Msg.Out ("  configuration: ", MxConfig.FindFile(), Wr.EOL);
+    Msg.Out ("  configuration: ", config, Wr.EOL);
     Msg.Out ("  host: ", MxConfig.HOST(), Wr.EOL);
-    Msg.Out ("  target: ", MxConfig.Get("TARGET"), Wr.EOL);
-    Msg.Out (Wr.EOL);
-    IF exit THEN Process.Exit (0); END;
-  END PrintVersion;
+  END StartInfo;
 
-PROCEDURE PrintHelp () =
+PROCEDURE PrintInfo (target: TEXT) =
   BEGIN
-    PrintVersion (FALSE);
-    FOR i := FIRST (HelpMsg) TO LAST (HelpMsg) DO
-      Msg.Out (HelpMsg[i], Wr.EOL);
+    Msg.Out ("  target: ", target, Wr.EOL);
+    Msg.Out (Wr.EOL);
+    IF info = Info.Help THEN
+      FOR i := FIRST (HelpMsg) TO LAST (HelpMsg) DO
+        Msg.Out (HelpMsg[i], Wr.EOL);
+      END;
     END;
     Process.Exit (0);
-  END PrintHelp;
+  END PrintInfo;
 
 CONST
   HelpMsg = ARRAY OF TEXT {
@@ -664,11 +669,12 @@ CONST
     "  -find          locate source files",
     "  -depend        output package dependencies",
     "",
-    "compile options:  (default: -g -w1)",
+    "compile options:  (default: -g -O0 -w1)",
     "  -g             produce symbol table information for debugger",
     "  -g0            disable debugger output",
     "  -O             optimize code (defaults to -O2)",
-    "  -O0 .. -O3     optimization level (0 - disable, 1 - limited, 2 - moderate, 3 - full)",
+    "  -O0 .. -O3     optimization level",
+    "                 O0 - disable, O1 - limited, O2 - moderate, O3 - full",
     "  -A             disable code generation for assertions",
     "  -once          don't recompile to improve opaque object code",
     "  -w0 .. -w3     limit compiler warning messages",
@@ -688,6 +694,21 @@ CONST
     "  -a <foo>       build library <foo>",
     "  -o <foo>       build program <foo>",
     "  -skiplink      skip the final link step",
+    "",
+    "m3front runtime checking options:  (default: all checks enabled)",
+    "  -X-NoAsserts     disable ASSERT pragmas (same as -A)",
+    "  -X-NoDebug       disable DEBUG pragmas",
+    "  -X-NoNarrowChk   disable NARROW checks",
+    "  -X-NoRangeChk    disable range checks",
+    "  -X-NoReturnChk   disable RETURN checks",
+    "  -X-NoCaseChk     disable CASE checks",
+    "  -X-NoTypecaseChk disable TYPECASE checks",
+    "  -X-NoNilChk      disable NIL checks",
+    "  -X-NoRaisesChk   disable RAISES checks",
+    "  -X-NoChecks      disable all runtime checks",
+    "",
+    "m3front misc options:",
+    "  -X-stats         report simple frontend stats",
     "",
     "messages:  (default: -why)",
     "  -silent        produce no diagnostic output",
@@ -723,7 +744,7 @@ CONST
     "  -tfile         generate the .M3IMPTAB file",
     "  -gw            install group writable files",
     "  -group-writable \"",
-    "  -pb <n>        allow <n> parallelism in running back-end (experimental)",
+    "  -pb <n>        allow <n> parallelism in running back-end",
     "  -no-m3ship-resolution use quake variables in .M3SHIP (experimental)",
     "",
     "environment variables:",
@@ -758,9 +779,13 @@ PROCEDURE Val(name: TEXT) : TEXT =
     RETURN res;
   END Val;
 
+TYPE
+  Info = {None, Version, Help};
+
 VAR
   defs := NEW(TextTextTbl.Default).init();
   traceQuake := FALSE;
+  info := Info.None;  (* help or version information requested *)
 BEGIN
   EVAL defs.put("CM3_RELEASE", Version.Text);  (* readable release version *)
   EVAL defs.put("CM3_VERSION", Version.Number);(* version as number *)
@@ -768,5 +793,7 @@ BEGIN
   EVAL defs.put("CM3_CREATED", Version.LastChanged); (* backw. compatibility *)
   EVAL defs.put("CM3_COMPILED", M3toC.StoT(Version.Created())); (* date of compilation *)
   EVAL defs.put("M3_PROFILING", "");           (* no profiling by default *)
+  EVAL defs.put("CM3_ATOMICS", "TRUE");        (* the back ends implement the atomic operations *)
+  EVAL defs.put("CM3_ATOMICS_ALL_BACKENDS", "TRUE"); (* and those in m3core's _AtomicBackendModes *)
   EVAL defs.put("EOL", Wr.EOL);
 END Makefile.

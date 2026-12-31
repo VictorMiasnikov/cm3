@@ -144,6 +144,14 @@ PROCEDURE Init
    of "system".  Returns TRUE iff the "system" was known and the initialization
    was successful.  *)
 
+PROCEDURE SetExtended (format: TEXT): BOOLEAN;
+(* Set EXTENDED's format, "binary64" or "binary128", as the target's
+   configuration states it (EXTENDED_FORMAT); call after Init.  Returns
+   FALSE, changing nothing, for any other format.  A binary64 EXTENDED is
+   aligned as LONGREAL is.  Init's own choice, binary128 on AMD64_LINUX
+   and binary64 elsewhere, stands where the configuration does not say,
+   as an older installed one does not (#1665). *)
+
 VAR (*CONST*)
   System_name: TEXT := NIL; (* initialized by "Init" *)
   OS_name: TEXT := NIL; (* initialized by "Init" *)
@@ -244,10 +252,17 @@ TYPE
   Precision = { Short, Long, Extended };
 
   Float = (*OPAQUE*) RECORD
-    pre      : Precision;
-    exponent : INTEGER;
-    fraction : EXTENDED;
+    pre  : Precision;
+    bits : FloatBits;
   END;
+  (* A target floating-point value: its IEEE 754 encoding in the target's
+     format for 'pre' -- binary32 for REAL, binary64 for LONGREAL, and for
+     EXTENDED binary64 or binary128 as Extended.size says -- least
+     significant byte first, the bytes beyond the format's zero.  It does
+     not depend on the host: a compiler whose own EXTENDED is binary64
+     holds a binary128 EXTENDED exactly.  Only TFloat looks inside. *)
+
+  FloatBits = ARRAY [0..15] OF BITS 8 FOR [0..255];
 
   Float_type = RECORD
     cg_type : CGType;     (* representation *)
@@ -273,12 +288,16 @@ VAR (*CONST*)
   (* The following differ only in alignment. *) 
   Longint   := Int64;
   Long      := Word64;
-  Longreal  := Float_type{CGType.LReel, Precision.Long, 64, 64, 8, Float{Precision.Long, 0, -1.79769313486231570x+308}, Float{Precision.Long, 0, 1.79769313486231570x+308}};
-VAR
-  Extended  := Float_type{CGType.XReel, Precision.Extended, 64, 64, 8, Float{Precision.Extended, 0, -1.79769313486231570x+308}, Float{Precision.Extended, 0, 1.79769313486231570x+308}};
+  Longreal  := Float_type{CGType.LReel, Precision.Long, 64, 64, 8,
+                 Float{Precision.Long, MinBinary64},
+                 Float{Precision.Long, MaxBinary64}};
+  Extended  := Float_type{CGType.XReel, Precision.Extended, 64, 64, 8,
+                 Float{Precision.Extended, MinBinary64},
+                 Float{Precision.Extended, MaxBinary64}};
+                 (* Init sets it for the target *)
 
 CONST
-  (*                   cg_type, size, align, pack, bytes, min, max *)
+  (*                   cg_type,   size, align, pack, bytes, min, max *)
   Addr32    = Int_type{CGType.Addr,   32, 32, 32, 4, TInt.Zero, TWord.Max32};
   Addr64    = Int_type{CGType.Addr,   64, 64, 64, 8, TInt.Zero, TWord.Max64};
   Int8      = Int_type{CGType.Int8,    8,  8,  8, 1, TInt.Min8, TInt.Max8};
@@ -291,10 +310,26 @@ CONST
   Word64    = Int_type{CGType.Word64, 64, 64, 64, 8, TInt.Zero, TWord.Max64};
   Char      = Word8;
   Void      = Int_type{CGType.Void,  0,  8,  0, 0, TInt.Zero, TInt.Zero};
-  Real      = Float_type{CGType.Reel, Precision.Short, 32, 32, 4, Float{Precision.Short, 0, -3.40282346638528860x+38}, Float{Precision.Short, 0, 3.40282346638528860x+38}};
+  Real      = Float_type{CGType.Reel, Precision.Short, 32, 32, 4,
+                Float{Precision.Short, MinBinary32},
+                Float{Precision.Short, MaxBinary32}};
+
+  (* the largest finite values of the IEEE formats, and their negations *)
+  MaxBinary32  = FloatBits{16_FF, 16_FF, 16_7F, 16_7F, 0, ..};
+  MinBinary32  = FloatBits{16_FF, 16_FF, 16_7F, 16_FF, 0, ..};
+  MaxBinary64  = FloatBits{16_FF, 16_FF, 16_FF, 16_FF,
+                           16_FF, 16_FF, 16_EF, 16_7F, 0, ..};
+  MinBinary64  = FloatBits{16_FF, 16_FF, 16_FF, 16_FF,
+                           16_FF, 16_FF, 16_EF, 16_FF, 0, ..};
+  MaxBinary128 = FloatBits{16_FF, 16_FF, 16_FF, 16_FF, 16_FF, 16_FF, 16_FF,
+                           16_FF, 16_FF, 16_FF, 16_FF, 16_FF, 16_FF, 16_FF,
+                           16_FE, 16_7F};
+  MinBinary128 = FloatBits{16_FF, 16_FF, 16_FF, 16_FF, 16_FF, 16_FF, 16_FF,
+                           16_FF, 16_FF, 16_FF, 16_FF, 16_FF, 16_FF, 16_FF,
+                           16_FE, 16_FF};
 
 CONST (* sorted list of supported machine alignments *)
-  Alignments = ARRAY [0..3] OF CARDINAL{8, 16, 32, 64};
+  Alignments = ARRAY [0..4] OF CARDINAL{8, 16, 32, 64, 128};
 
 (*------------------------------------------------------- procedure calls ---*)
 
@@ -418,13 +453,6 @@ CONST
    * PCC_bitfield_type_matters = true:
    *   BYTESIZE(RECORD BITS 8 FOR a:int; END) == 4
    *)
-
-VAR (*CONST*)
-  Allow_packed_byte_aligned: BOOLEAN;
-  (* Allow the compiler to align scalar types on byte boundaries when packing.
-     The target processor must support byte alignment of scalar store and
-     loads. This does not remove the restriction that bitfields may not cross
-     word boundaries. *)
 
   (* NIL checking *)
   CONST First_readable_addr: CARDINAL = 4096 (* * Char.size *);

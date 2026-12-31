@@ -120,7 +120,9 @@ PROCEDURE Create (elts: Scope.T): P =
 PROCEDURE SetRep (p: P) =
   VAR max: Target.Int;
   BEGIN
-    IF NOT TInt.FromInt (p.n_elts-1, max)
+    (* An empty enumeration, {}, has no values: the smallest representation.
+       Its maximum, -1, compared as a word below, would choose the largest. *)
+    IF NOT TInt.FromInt (MAX (p.n_elts-1, 0), max)
       OR TInt.LT (max, Target.Integer.min)
       OR TInt.LT (Target.Integer.max, max) THEN
       Error.Msg ("enumeration type too large");
@@ -168,11 +170,7 @@ PROCEDURE NoStraddle
     sz := TargetMap.Word_types [p.rep].size;
     z0: INTEGER;
   BEGIN
-    IF p.info.lazyAligned THEN
-      z0 := offset DIV Target.Byte * Target.Byte;
-    ELSE
-      z0 := offset DIV Target.Integer.align * Target.Integer.align;
-    END;
+    z0 := offset DIV Target.Integer.align * Target.Integer.align;
     RETURN (offset + sz) <= (z0 + Target.Integer.size);
   END NoStraddle;
 

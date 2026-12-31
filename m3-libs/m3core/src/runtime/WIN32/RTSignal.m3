@@ -3,8 +3,8 @@
 
 UNSAFE MODULE RTSignal;
 
-IMPORT RT0, RTMachInfo, RTError, RTException, RTProcess, RuntimeError;
-IMPORT WinBase, WinCon, WinDef, WinNT, ThreadContext, Thread, RTThread;
+IMPORT RT0, RTMachInfo, RTError, RTException, RTProcess, RuntimeError, RTSignalC;
+IMPORT WinBase, WinBaseTypes, WinCon, WinDef, WinNT, ThreadContext, Thread, RTThread;
 
 TYPE
   RTE = RuntimeError.T;
@@ -12,8 +12,21 @@ TYPE
 VAR
   old_filter: WinBase.PTOP_LEVEL_EXCEPTION_FILTER := NIL;
 
+CONST CxxException = 16_E06D7363;  (* Visual C++'s code for a throw *)
+
+(* Stack the exception filter and the runtime error report it makes can use
+   after a thread's stack overflows (ReserveOverflowStack). *)
+CONST OverflowStack = 64 * 1024;
+
+PROCEDURE ReserveOverflowStack () =
+  VAR size: WinBaseTypes.UINT32 := OverflowStack;
+  BEGIN
+    EVAL WinBase.SetThreadStackGuarantee (ADR (size));
+  END ReserveOverflowStack;
+
 PROCEDURE InstallHandlers () =
   BEGIN
+    ReserveOverflowStack ();  (* for the main thread *)
     old_filter := WinBase.SetUnhandledExceptionFilter (RuntimeFilter);
     RTProcess.RegisterInterruptSetup (InstallInterruptHandler,
                                       RestoreInterruptHandler);
@@ -40,6 +53,24 @@ PROCEDURE RuntimeFilter (info: WinNT.PEXCEPTION_POINTERS): WinDef.LONG =
           RETURN -1; (* == EXCEPTION_CONTINUE_EXECUTION in EXCPT.H *)
         END;
       END;
+    END;
+
+    IF (err = CxxException) THEN
+      (* A C++ exception: with C++ exception handling (ex_stack) a
+         Modula-3 exception that nothing handled.  It is no system error
+         to convert, and raising from here cannot unwind out of the filter.
+         The filter RTExStack installed before this one reports it. *)
+      IF (old_filter # NIL) THEN RETURN old_filter (info) END;
+      RETURN 0; (* == EXCEPTION_CONTINUE_SEARCH in EXCPT.H *)
+    END;
+
+    IF (err = WinBase.EXCEPTION_STACK_OVERFLOW) THEN
+      (* Report it here rather than as an M3 exception: the stack is gone,
+         and with C++ exception handling (ex_stack) a raise cannot unwind
+         out of this filter.  The stack ReserveOverflowStack keeps is what
+         the report runs on.  Then let Windows end the process. *)
+      RTError.ReportPC (pc, "A thread stack overflowed.");
+      RETURN 0; (* == EXCEPTION_CONTINUE_SEARCH in EXCPT.H *)
     END;
 
     (* try converting the system exception into an M3 exception *)
@@ -89,6 +120,11 @@ PROCEDURE Raise (rte: RTE;  err, pc: INTEGER;
   VAR f: UNTRACED REF Frame;
   BEGIN
     IF (ctxt = NIL) THEN RETURN FALSE; END;
+
+    IF RTSignalC.Arch() # RTSignalC.i386() THEN
+      SystemError (ORD (rte), err, LOOPHOLE (pc, ADDRESS));
+      RETURN TRUE;
+    END;
 
     f := LOOPHOLE (ctxt.Esp - ADRSIZE (Frame), UNTRACED REF Frame);
     IF WinBase.IsBadWritePtr (f, BYTESIZE(f^)) # 0 THEN

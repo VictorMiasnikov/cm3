@@ -28,6 +28,7 @@ TYPE
     vars   : REF ARRAY OF M3CG.Var;
     procs  : REF ARRAY OF M3CG.Proc;
     labels : REF ARRAY OF M3CG.Label;
+    version: INTEGER;  (* M3CG_Binary.Version or .OldVersion *)
   END;
 
 TYPE
@@ -222,11 +223,12 @@ PROCEDURE Inhale (rd: Rd.T;  cg: M3CG.T) =
     FOR i := 0 TO LAST(s.labels^) DO s.labels[i] := M3CG.No_label END;
 
     cmd := Scan_int (s);
-    IF (cmd # M3CG_Binary.Version) THEN
+    IF (cmd # M3CG_Binary.Version) AND (cmd # M3CG_Binary.OldVersion) THEN
       Error (s, "** bad intermediate code version: expected ",
                 Fmt.Int (M3CG_Binary.Version) & ", but found ",
                 Fmt.Int (cmd));
     END;
+    s.version := cmd;
 
     LOOP
       op := GetByte (s);
@@ -380,7 +382,7 @@ PROCEDURE Scan_float (VAR s: State): Target.Float =
     i       := GetByte (s);
     pre     := Target.Precision.Short;
     n_bytes : INTEGER;
-    bytes   : ARRAY [0..BYTESIZE(EXTENDED)] OF TFloat.Byte;
+    bytes   : ARRAY [0..4 * BYTESIZE(REAL)] OF TFloat.Byte;
     result  : Target.Float;
   BEGIN
     CASE i OF
@@ -654,9 +656,12 @@ PROCEDURE declare_object (VAR s: State) =
       n_fields   := Scan_int (s);
       n_methods  := Scan_int (s);
       field_size := Scan_int (s);
+      field_offset  := Scan_int (s);
+      method_offset := Scan_int (s);
   BEGIN
     s.cg.declare_object (type, super, brand, traced,
-                         n_fields, n_methods, field_size);
+                         n_fields, n_methods, field_size,
+                         field_offset, method_offset);
   END declare_object;
 
 PROCEDURE declare_method (VAR s: State) =
@@ -913,9 +918,11 @@ PROCEDURE import_procedure (VAR s: State) =
       ret_type := Scan_type (s);
       calling  := Scan_callConv (s);
       p        := Scan_int (s);
+      external := s.version # M3CG_Binary.OldVersion AND Scan_bool (s);
       (* TODO return_typeid, return_typename but nobody uses it *)
   BEGIN
-    AddProc (s, p, s.cg.import_procedure (name, n_params, ret_type, calling));
+    AddProc (s, p, s.cg.import_procedure (name, n_params, ret_type, calling,
+                                          external := external));
   END import_procedure;
 
 PROCEDURE declare_procedure (VAR s: State) =

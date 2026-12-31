@@ -89,6 +89,8 @@ PROCEDURE EmitRaise (v: Value.T;  arg: Expr.T) =
     info: Type.Info;
     p := RunTyme.LookUpProc (RunTyme.Hook.RaiseEx);
     tmp: CG.Val;
+    handler, handlerBody: CG.Label;
+    handlerInfo: CG.Var;
   BEGIN
     Value.Declare (t);
     <*ASSERT t.offset # 0*>
@@ -121,17 +123,13 @@ PROCEDURE EmitRaise (v: Value.T;  arg: Expr.T) =
         LoadSelf (t);
         CG.Pop_param (CG.Type.Addr);
         CG.Push (tmp);
-        IF (arg_type # CG.Type.Addr) THEN
-          CG.Loophole (arg_type, CG.Type.Addr);
-        END;
+        ArgToWord (arg_type);
         CG.Pop_param (CG.Type.Addr);
         PassLocation ();
       ELSE
         PassLocation ();
         CG.Push (tmp);
-        IF (arg_type # CG.Type.Addr) THEN
-          CG.Loophole (arg_type, CG.Type.Addr);
-        END;
+        ArgToWord (arg_type);
         CG.Pop_param (CG.Type.Addr);
         LoadSelf (t);
         CG.Pop_param (CG.Type.Addr);
@@ -144,6 +142,13 @@ PROCEDURE EmitRaise (v: Value.T;  arg: Expr.T) =
       arg_type := info.stk_type;
       Expr.Prep (arg);
       AssignStmt.EmitRTCheck (t.tipe, arg);
+      IF (arg_type # CG.Type.Addr) AND Expr.CopyNeedsBarrier (arg) THEN
+        (* Copy the argument now, with the read barrier on the references
+           the copy loads: the barrier is a call, so it cannot come among
+           the raise call's parameters. *)
+        Formal.GenCopy (expr_type, barrier := TRUE);
+        arg_type := CG.Type.Addr;  (* copied *)
+      END;
       tmp := CG.Pop ();
       CG.Start_call_indirect (CG.Type.Void, Target.DefaultCall);
       IF Target.DefaultCall.args_left_to_right THEN
@@ -161,7 +166,15 @@ PROCEDURE EmitRaise (v: Value.T;  arg: Expr.T) =
       CG.Add_offset (M3RT.ED_SIZE);
       CG.Boost_addr_alignment (Target.Address.align);
       CG.Load_indirect (CG.Type.Addr, 0, Target.Address.size, CG.ProcAlign ());
-      CG.Gen_Call_indirect (CG.Type.Void, Target.DefaultCall);
+      (* Inside a TRY, the raise must be an invoke of the handler, as any
+         other call is (Procedure.EmitCall, UserProc): with ex_stack, a
+         TRY whose body has no invoke gets no handler. *)
+      IF Marker.NextHandler (handler, handlerBody, handlerInfo) THEN
+        CG.Invoke_indirect (CG.Type.Void, Target.DefaultCall, handler);
+        Marker.Invoked ();
+      ELSE
+        CG.Gen_Call_indirect (CG.Type.Void, Target.DefaultCall);
+      END;
       EVAL Marker.EmitExceptionTest (Procedure.Signature (p), need_value := FALSE);
       CG.Free (tmp);
     END;
@@ -198,6 +211,48 @@ PROCEDURE PassLocation () =
       CG.Pop_param (CG.Type.Addr);
     END;
   END PassLocation;
+
+(* EXPORTED: *)
+PROCEDURE ArgToWord (t: CG.Type) =
+  BEGIN
+    CASE t OF
+    | CG.Type.Addr =>
+    | CG.Type.Reel =>
+        CG.Loophole (t, CG.Type.Int32);
+        IF Target.Integer.cg_type # CG.Type.Int32 THEN
+          CG.Loophole (CG.Type.Int32, Target.Integer.cg_type);
+        END;
+        CG.Loophole (Target.Integer.cg_type, CG.Type.Addr);
+    | CG.Type.LReel, CG.Type.XReel =>
+        (* XReel arrives here only where EXTENDED is 64 bits (Darwin,
+           Windows): a larger argument, such as AMD64_LINUX's 128-bit
+           EXTENDED, is passed by reference (ArgByReference, refTipe) and
+           never reaches ArgToWord. *)
+        CG.Loophole (t, CG.Type.Int64);
+        CG.Loophole (CG.Type.Int64, CG.Type.Addr);
+    ELSE
+      CG.Loophole (t, CG.Type.Addr);
+    END;
+  END ArgToWord;
+
+(* EXPORTED: *)
+PROCEDURE ArgFromWord (t: CG.Type) =
+  BEGIN
+    CASE t OF
+    | CG.Type.Addr =>
+    | CG.Type.Reel =>
+        CG.Loophole (CG.Type.Addr, Target.Integer.cg_type);
+        IF Target.Integer.cg_type # CG.Type.Int32 THEN
+          CG.Loophole (Target.Integer.cg_type, CG.Type.Int32);
+        END;
+        CG.Loophole (CG.Type.Int32, t);
+    | CG.Type.LReel, CG.Type.XReel =>
+        CG.Loophole (CG.Type.Addr, CG.Type.Int64);
+        CG.Loophole (CG.Type.Int64, t);
+    ELSE
+      CG.Loophole (CG.Type.Addr, t);
+    END;
+  END ArgFromWord;
 
 (* EXPORTED: *)
 PROCEDURE ArgByReference (type: Type.T): BOOLEAN =

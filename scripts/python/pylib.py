@@ -313,7 +313,7 @@ def _GetAllTargets():
     for proc in ["ALPHA", "ALPHA32", "ALPHA64", "AMD64", "ARM", "ARMEL",
                  "ARM32", "ARM64", "ARM64EC", "IA64", "I386", "PPC", "PPC32",
                  "PPC64", "SPARC", "SPARC32", "SPARC64", "MIPS32", "MIPS64EL",
-                 "MIPS64", "PA32", "PA64", "RISCV64", "SH"]:
+                 "MIPS64", "PA32", "PA64", "RISCV64", "S390X", "SH"]:
         for os in ["AIX",  "CE", "CYGWIN", "DARWIN",  "FREEBSD", "HAIKU",
                    "HPUX", "HPUX32", "HPUX64", "INTERIX", "IRIX", "LINUX",
                    "MINGW", "NETBSD", "NT", "NT32", "NT64", "OPENBSD", "OSF",
@@ -1010,6 +1010,8 @@ def _MakeTGZ(a):
     else:
         Tar = SearchPath("gtar") or SearchPath("tar")
     b = Tar + " cfz " + out + " " + a
+    if SearchPath("wsl.exe") or SearchPath("wsl"):
+        b = "wsl " + b
     print(b + "\n")
     os.system(b)
 
@@ -1017,12 +1019,14 @@ def _MakeZip(a):
     out = a + ".zip"
     DeleteFile(out)
     b = "zip -r " + out + "  " + a
+    if SearchPath("wsl.exe") or SearchPath("wsl"):
+        b = "wsl " + b
     print(b + "\n")
     os.system(b)
 
 #-----------------------------------------------------------------------------
 
-def _SqueezeSpaces(a):
+def SqueezeSpaces(a):
     # squeeze runs of spaces and spaces at ends
     a = re.sub("  +", " ", a)
     a = re.sub(" +$", "", a)
@@ -1072,6 +1076,8 @@ if _Program != "make-msi.py":
 
 def _FilterPackage(Package):
     PackageConditions = {
+        "llvm22": False, # TODO: Need to handle LLVM automatically.
+        "llvm22bindings": False, # TODO: Need to handle LLVM automatically.
         "m3gdb": (M3GDB or CM3_GDB) and
                     {"FreeBSD4": True,
                     "LINUXLIBC6" : True,
@@ -1093,6 +1099,11 @@ def _FilterPackage(Package):
 
 def FilterPackages(Packages):
     Packages = filter(_FilterPackage, Packages)
+    if TargetOS == "WIN32":
+        g1 = PackageSets["caltech-parser"]
+        g2 = PackageSets["caltech-other"]
+        g3 = PackageSets["m3-scheme"]
+        Packages = filter(lambda p: not (p in g1 or p in g2 or p in g3), Packages)
     return Packages
 
 def GroupsToPackages(Packages):
@@ -1949,7 +1960,8 @@ of this software.
                 state.id += 1
                 CopyFile(os.path.join(dir, a), os.path.join(license, "COPYRIGHT-CALTECH-" + str(state.id)))
 
-    os.path.walk(os.path.join(Root, "caltech-parser"), Callback, state)
+    for root, dirs, files in os.walk(os.path.join(Root, "caltech-parser")):
+        Callback(state, root, files)
 
 def GetStage():
     global STAGE
@@ -1967,20 +1979,23 @@ def GetStage():
 # For now though, we only build min.
 
 def FormInstallRoot(PackageSetName):
-    AltConfig = {"NT386":"x86"}.get(Config, Config)
+    AltConfig = {"NT386":"I386_NT"}.get(Config, Config)
     a = os.path.join(GetStage(), "cm3-" + PackageSetName + "-" + AltConfig + "-" + CM3VERSION)
+    c = a
     if Config == "NT386" or Config.endswith("_NT"):
         a = a + "-VC" + GetVisualCPlusPlusVersion()
     else:
         b = os.popen("uname -sr").read()
-        b = re.sub("Linux 2\.4\..+$", "Linux2.4", b)
-        b = re.sub("Linux 2\.6\..+$", "", b)
+        b = re.sub("Linux 2\\.4\\..+$", "Linux2.4", b)
+        b = re.sub("Linux 2\\.6\\..+$", "", b)
         b = re.sub("-.*$", "", b)
         b = re.sub("SunOS", "Solaris", b)
         b = re.sub("[ \r\n]", "", b)
         if len(b) > 0:
             a = a + "-" + b
-    a = a + "-" + time.strftime("%Y%m%d")
+    # undo much of above
+    # TODO: git hash
+    a = c + "-" + time.strftime("%Y%m%d")
     return a
 
 def SearchPathWix():
@@ -2029,8 +2044,15 @@ def MakeMSIWithWix(input):
     wix = open(input + ".wxs", "w")
     wix.write("""<?xml version='1.0' encoding='windows-1252'?>
 <Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
-    <Product Name='Modula-3' Id='%s' Language='1033' Codepage='1252' Version='1.0.0' Manufacturer='.'>
-        <Package Id='*' Keywords='.' Description="." Comments='.' Manufacturer='.' InstallerVersion='100' Languages='1033' Compressed='yes' SummaryCodepage='1252'/>
+    <Product Name='Modula-3 5.11.9.25041221' Id='%s' UpgradeCode='ba24912d-ba68-4235-8573-bf977ad82faf' Language='1033' Codepage='1252' Version='5.11.9.25041221' Manufacturer='.'>
+        <Package Id='ab24912d-ba68-4235-8573-bf977ad82faf' Keywords='.' Description="." Comments='.' Manufacturer='.' InstallerVersion='100' Languages='1033' Compressed='yes' SummaryCodepage='1252'/>
+        <Upgrade Id='ba24912d-ba68-4235-8573-bf977ad82faf'>
+            <UpgradeVersion 
+                Minimum="5.11.4.00000000"  IncludeMinimum="yes"
+                Maximum="5.11.9.25041221"  IncludeMaximum="no"
+                Property="PREVIOUSVERSIONSINSTALLED" 
+            />
+        </Upgrade>
         <Media Id='1' Cabinet='Sample.cab' EmbedCab='yes'/>
         <Directory Id='TARGETDIR' Name='SourceDir'>
             <Directory Id='INSTALLDIR' Name='cm3'>""" % (str(uuid.uuid4()).upper()))
@@ -2080,8 +2102,12 @@ def MakeMSIWithWix(input):
     wix.write("""
         </Feature>
         <Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR"/>
+        <Property Id="PREVIOUSVERSIONSINSTALLED" Secure="yes" />
         <UIRef Id="WixUI_InstallDir" />
         <UIRef Id="WixUI_ErrorProgressText" />
+        <InstallExecuteSequence>
+          <RemoveExistingProducts After='InstallInitialize' />
+        </InstallExecuteSequence>
     </Product>
 </Wix>
 """)
@@ -2248,6 +2274,8 @@ def MakeDebianPackage(input, prefix):
     os.system(command)
 
     command = "gzip ../control.tar"
+    if SearchPath("wsl.exe") or SearchPath("wsl"):
+        command = "wsl " + command
     print(command)
     os.system(command)
 

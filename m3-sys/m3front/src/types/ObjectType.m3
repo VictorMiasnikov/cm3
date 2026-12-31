@@ -34,6 +34,8 @@ TYPE
         methodOffset : INTEGER;
         overrideSize : INTEGER;
         tc_module    : Module.T;
+        offsetsUnit  : Module.T;  (* the unit fieldOffset and methodOffset
+                                     were computed for *)
         inPrimLookUp : BOOLEAN;
         isTraced     : BOOLEAN;
         user_name    : TEXT;
@@ -168,6 +170,7 @@ PROCEDURE New (super: Type.T;  traced: BOOLEAN;  brand: Brand.T;
     p.methodOffset := Unchecked_offset;
     p.overrideSize := 0;
     p.tc_module    := NIL;
+    p.offsetsUnit  := NIL;
     p.inPrimLookUp := FALSE;
     p.user_name    := NIL;
     RETURN p;
@@ -379,6 +382,55 @@ PROCEDURE Check (p: P) =
           Error.Msg ("illegal recursive supertype (2.4.8).");
           super := NIL;
           p.superType := NIL;
+        ELSE
+          (* Also catch multi-step cycles through opaque revelations
+             (e020: REVEAL V = W OBJECT...; W = V OBJECT... — V's chain is
+             W -> revealed W = V-object -> V -> ... back to p).  Walk the
+             revealed super chain; re-encountering p (or exhausting a sane
+             bound) is the same error.  Without this the C backend fails
+             only by accident (broken generated code) and the MSIR backend
+             compiled the cycle into a crashing executable. *)
+          VAR s := super;  steps := 0;
+          BEGIN
+            LOOP
+              IF s = NIL OR steps >= 1000 THEN
+                IF steps >= 1000 THEN
+                  Error.Msg ("illegal recursive supertype (2.4.8).");
+                  super := NIL;
+                  p.superType := NIL;
+                END;
+                EXIT;
+              END;
+              s := Type.Strip (s);
+              TYPECASE s OF
+              | NULL => EXIT;
+              | P (sp) =>
+                  IF sp = p THEN
+                    Error.Msg ("illegal recursive supertype (2.4.8).");
+                    super := NIL;
+                    p.superType := NIL;
+                    EXIT;
+                  END;
+                  s := sp.superType;
+              ELSE
+                  IF OpaqueType.Is (s) THEN
+                    (* Follow the REVELATION when one is visible — the cycle
+                       runs through it; the declared bound (<: ROOT) would
+                       end the walk without seeing it. *)
+                    VAR r := Revelation.LookUp (s);
+                    BEGIN
+                      IF r # NIL
+                        THEN s := r;
+                        ELSE s := OpaqueType.Super (s);
+                      END;
+                    END;
+                  ELSE
+                    EXIT;
+                  END;
+              END;
+              INC (steps);
+            END;
+          END;
         END;
       ELSE
         (* super type isn't an object! *)
@@ -479,10 +531,13 @@ PROCEDURE Compiler (p: P) =
     GenOverrides (methods, FALSE);
     GenFields (fields, FALSE);
 
+    GetOffsets(p, TRUE);
+
     (* declare myself, my fields, and my methods *)
     CG.Declare_object (Type.GlobalUID (p), Type.GlobalUID (p.superType),
                        Brand.ToText (p.brand), p.isTraced, nFields,
-                       nMethods, nOverrides, p.fieldSize);
+                       nMethods, nOverrides, p.fieldSize,
+                       p.fieldOffset, p.methodOffset);
     GenMethods (methods, TRUE);
     GenOverrides (methods, TRUE);
     GenFields (fields, TRUE);
@@ -819,6 +874,7 @@ PROCEDURE GenInitProc (p: P): CG.Proc =
     CG.Begin_procedure (proc);
 
     (* allocate and initialize a pointer to the data fields *)
+    GetOffsets (p, use_magic := TRUE);
     CG.Load_addr (obj, 0, p.fieldAlign);
     IF (p.fieldOffset >= 0) THEN
       (* the field offsets are constant *)
@@ -1089,7 +1145,7 @@ PROCEDURE GetSizes (p: P) =
     ELSE
       (* compute the field sizes and alignments *)
       RecordType.SizeAndAlignment
-        ( p.fields, p.info.lazyAligned, (*OUT*) min_size, (*OUT*) p.fieldSize,
+        ( p.fields, (*OUT*) min_size, (*OUT*) p.fieldSize,
           (*OUT*) p.fieldAlign, (*OUT*) solid
         );
       p.info.addr_align := MAX (p.info.addr_align, p.fieldAlign);
@@ -1100,8 +1156,27 @@ PROCEDURE GetSizes (p: P) =
   END GetSizes;
 
 PROCEDURE GetOffsets (p: P;  use_magic: BOOLEAN) =
-  VAR super: P;  d_size, m_size: INTEGER;
+  (* Compute p's field and method offsets for the unit being compiled.  They
+     depend on the unit: on the revelations visible in it (Confirm), and on
+     the opaque layouts ("magic") the builder offers it and that it records
+     as its own uses (FindMagic).  An imported type is shared by every unit
+     compiled in one cm3 run, so offsets cached on it for another unit are
+     recomputed, not reused.  Reusing them made a unit's code and link
+     information depend on the units compiled before it in the same run:
+     known offsets came without the unit seeing the revelation or recording
+     the magic they need, and a failed search ("Unknown_w_magic") stopped a
+     later unit, or the builder's recompilation of this one for new magic,
+     from using a revelation or magic it does have. *)
+  VAR super: P;  d_size, m_size, super_id, save: INTEGER;
+      unit := Module.Current ();
   BEGIN
+    IF (p.offsetsUnit # unit) THEN
+      (* computed for another unit, if at all *)
+      p.offsetsUnit  := unit;
+      p.fieldOffset  := Unchecked_offset;
+      p.methodOffset := Unchecked_offset;
+    END;
+
     IF (p.fieldOffset >= 0) THEN
       (* already done *)
       RETURN;
@@ -1138,24 +1213,51 @@ PROCEDURE GetOffsets (p: P;  use_magic: BOOLEAN) =
           p.fieldOffset  := RecordType.RoundUp (p.fieldOffset, p.fieldAlign);
           p.methodOffset := super.methodOffset + super.methodSize;
         END;
-      ELSIF (use_magic)
-        AND FindMagic (Type.GlobalUID (p.superType), d_size, m_size) THEN
-        p.fieldOffset  := RecordType.RoundUp (d_size, p.fieldAlign);
-        p.methodOffset := m_size;
+      ELSIF (use_magic) THEN
+        super_id := Type.GlobalUID (p.superType);
+        IF HasMagicCycle (super_id) THEN
+          save := Scanner.offset;
+          Scanner.offset := p.origin;
+          Error.Msg ("illegal recursive supertype (2.4.8).");
+          Scanner.offset := save;
+        ELSIF FindMagic (super_id, d_size, m_size) THEN
+          p.fieldOffset  := RecordType.RoundUp (d_size, p.fieldAlign);
+          p.methodOffset := m_size;
+        END;
       END;
     END;
   END GetOffsets;
 
-PROCEDURE FindMagic (t_id: INTEGER;  VAR d_size, m_size: INTEGER): BOOLEAN =
-  VAR super, my_d_size, my_d_align, my_m_size, s_d_size, s_m_size: INTEGER;
+PROCEDURE IsMagicRoot (t_id: INTEGER): BOOLEAN =
   BEGIN
     IF (NIL_ID = 0) THEN
       NIL_ID   := Type.GlobalUID (NIL);
       ROOT_ID  := Type.GlobalUID (ObjectRef.T);
       UROOT_ID := Type.GlobalUID (ObjectAdr.T);
     END;
+    RETURN (t_id = NIL_ID) OR (t_id = ROOT_ID) OR (t_id = UROOT_ID);
+  END IsMagicRoot;
 
-    IF (t_id = NIL_ID) OR (t_id = ROOT_ID) OR (t_id = UROOT_ID) THEN
+PROCEDURE HasMagicCycle (t_id: INTEGER): BOOLEAN =
+  (* Brent's cycle detection on the supertype chain, which can loop when
+     revelations in separate units make opaque types each other's supertype. *)
+  VAR mark := t_id;  steps := 0;  limit := 1;  d_size, d_align, m_size: INTEGER;
+  BEGIN
+    LOOP
+      IF IsMagicRoot (t_id)
+        OR NOT Host.env.find_opaque_magic (t_id, t_id, d_size, d_align, m_size)
+        THEN RETURN FALSE;
+      END;
+      IF (t_id = mark) THEN RETURN TRUE END;
+      INC (steps);
+      IF (steps = limit) THEN mark := t_id;  limit := limit * 2;  steps := 0 END;
+    END;
+  END HasMagicCycle;
+
+PROCEDURE FindMagic (t_id: INTEGER;  VAR d_size, m_size: INTEGER): BOOLEAN =
+  VAR super, my_d_size, my_d_align, my_m_size, s_d_size, s_m_size: INTEGER;
+  BEGIN
+    IF IsMagicRoot (t_id) THEN
       d_size := Target.Address.size;
       m_size := 0;
       RETURN TRUE;

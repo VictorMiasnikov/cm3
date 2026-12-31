@@ -1,0 +1,189 @@
+
+% File: m3-sys/llvm22bindings/src/m3makefile
+
+% Copyright 2015, Rodney M. Bates.
+% rodney.m.bates@acm.org
+% Licensed under the Gnu Public License, version 2 or later.
+
+% This package contains Modula-3 bindings to the llvm infrastructure,
+% You should have installed the llvm libraries in the appropriate place
+% for this version of the bindings ie llvm version 22 
+
+import ("m3core")
+
+Interface ("LLVMTypes") 
+Interface ("DwarfConst") 
+Module    ("LLVMRaw") 
+Module    ("LLVM") 
+Module    ("M3DebugInfoRaw") 
+Module    ("M3DebugInfo") 
+
+% The version of this binding. Should agree with users installed version.
+VER = "22"
+
+% set this to TRUE if you want to build m3llvm standalone in llvm22 dir
+STATIC = FALSE
+
+/*
+  The system libraries LLVM itself needs, as llvm-config reports them.
+  A shared libLLVM (Homebrew, most Linux distributions) carries its own
+  dependencies, so there are none.  Static LLVM libraries need zlib,
+  zstd and so on.  Entries are "-lname" or, for some builds, the
+  absolute path of a library on the machine where LLVM was built
+  (e.g. /opt/homebrew/lib/libzstd.a in the llvm.org macOS release).
+  A path that exists here is linked from its directory; one that
+  doesn't is linked by name, from the linker's default directories
+  (/usr/local/lib, say).  Anything else is reported and skipped.
+
+  An LLVM that ships its own libc++ (the llvm.org release for macOS)
+  has it linked in place of the system's, because LLVM's lib directory
+  comes first on the link line.  Apple's libc++ re-exports libc++abi,
+  but that one does not, so on Darwin libc++abi is named too when it is
+  there.  So is libunwind: the release's libc++abi re-exports it, and ld
+  warns that it links it directly when it is not named.  The library then
+  needs that directory at run time (rpath or DYLD_LIBRARY_PATH) to find
+  @rpath/libc++.1.dylib.
+  M3_LLVM_BINDINGS_ADD_LIB_UNWIND and M3_LLVM_BINDINGS_ADD_LIB_CPP_ABI
+  name libunwind and libc++abi from that directory anywhere.
+*/
+proc llvm_system_libs() is
+      local libdir = skipr (q_exec_get ("llvm-config --libdir")[1])
+      local libs = skipr (q_exec_get ("llvm-config --system-libs")[1])
+      if not equal (libs, "")
+        foreach lib in split (libs, " ")
+          local base = pn_lastbase (lib)
+          if equal (sub (lib, 0, 2), "-l")
+            import_lib (sub (lib, 2, len (lib)), libdir)
+          else if equal (sub (lib, 0, 1), "/") and equal (sub (base, 0, 3), "lib")
+            local name = sub (base, 3, len (base))
+            if fs_isfile (lib)
+              import_lib (name, pn_prefix (lib))
+            else
+              write ("Note: llvm-config --system-libs names " & lib
+                       & ", which is not here; linking -l" & name & "\n")
+              import_lib (name, libdir)
+            end
+          else
+            if not equal (lib, "")
+              write ("Warning: ignoring llvm-config --system-libs entry " & lib & "\n")
+            end
+          end end
+        end
+        local own_cxxabi = equal (TARGET_OS, "DARWIN")
+          and (fs_isfile (libdir & "/libc++abi.dylib")
+               or fs_isfile (libdir & "/libc++abi.a"))
+        if defined ("M3_LLVM_BINDINGS_ADD_LIB_UNWIND")
+          import_lib("unwind", libdir)
+        else if own_cxxabi
+          if fs_isfile (libdir & "/libunwind.dylib") or fs_isfile (libdir & "/libunwind.a")
+            import_lib("unwind", libdir)
+          end
+        end end
+        if defined ("M3_LLVM_BINDINGS_ADD_LIB_CPP_ABI") or own_cxxabi
+          import_lib("c++abi", libdir)
+        end
+      end
+end
+
+if equal (OS_TYPE, "POSIX")
+
+  if STATIC
+  % Set the location of the static posix libraries that llvm depends on.
+  % You will need these if you try to build the main program standalone
+  % These can change with package upgrades.  Linux only.
+    LIB_DIR1 = "/usr/lib/gcc/x86_64-linux-gnu/14"
+    LIB_DIR2 = "/usr/lib/x86_64-linux-gnu"
+    % llvm needs the stdc++ lib and the compression libs z and zstd.
+    import_lib("stdc++",LIB_DIR1)
+    % apt-get install libz-dev
+    import_lib("z",LIB_DIR2)
+    % apt-get install libzstd-dev
+    import_lib("zstd",LIB_DIR2)
+  else
+    llvm_system_libs()
+  end
+
+%  these should not be needed
+%  import_lib("dl",LIB_DIR1)
+%  import_lib("curses",LIB_DIR1)
+%  import_lib("termcap",LIB_DIR1)
+
+else
+
+% Windows
+  % set the location of windows system libraries that llvm depends on
+  LIB_DIR = ""
+
+  import_lib("shell32"      ,LIB_DIR)
+  import_lib("ole32"        ,LIB_DIR)
+  import_lib("msvcprt"      ,LIB_DIR)
+  import_lib("oldnames"     ,LIB_DIR)
+ 
+% may need these in future
+%  import_lib("psapi"        ,LIB_DIR)
+%  import_lib("oleaut32"     ,LIB_DIR)
+%  import_lib("uuid"         ,LIB_DIR)  
+%  import_lib("libvcruntime" ,LIB_DIR)
+%  import_lib("libcmt"       ,LIB_DIR)  
+end
+
+/* 
+  Import the LLVM libraries using llvm-config.
+  LLVM library order is important and hard to get correct with
+  such a large number of libs and new libraries added with
+  each new version. Using llvm-config --libs takes the guesswork out.
+  We get the list of libraries in the order they are needed in the link.
+  Then reverse the order.
+*/
+
+proc llvmlibs() is
+
+      % get the location of the llvm libraries
+      local llvm_libdir = q_exec_get ("llvm-config --libdir")
+      local libdir= skipr(llvm_libdir[1])
+
+      % get the full list of lib names of which we only use a small number
+      %we only use components Core Target BitWriter TransformUtils which could
+      %be used to restrict the --libs in case of llvm build with multiple
+      %static libs but some distributions only generate the single LLVMLib
+      local libnames = q_exec_get ("llvm-config --libs")
+      local lib_arr = split(skipr(libnames[1])," ")
+
+      local lib_tab = {}
+      local key = "x"
+      foreach lib in lib_arr
+          lib_tab{key} = lib
+          key = key & "x"
+      end
+
+      %reverse extraction
+      local lib = ""
+      foreach name in lib_arr
+        %lets hope there are no more than 500 libs
+        key = sub(key,1,500)
+        lib = lib_tab{key}
+
+        lib = sub(lib,2,len(lib)) %remove -l prefix
+
+        %write("key: " & key & " val " & lib & "\n")
+        import_lib(lib,libdir)
+      end
+end
+
+%Find out which version of LLVM we have installed.
+%if this fails (llvm-config not found) check if your path
+%is set to the installed bin dir for llvm
+proc llvmver() is
+      local llvm_version = q_exec_get ("llvm-config --version")
+      local ver_arr = split(skipr(llvm_version[1]),".")
+      local ver = ver_arr[0]
+      if not equal(ver, VER)
+        write("Warning: Installed version of llvm (" & ver & ") not equal to this binding(" & VER & ")\n")
+      end
+end
+
+llvmver()
+llvmlibs()
+
+Library ("llvm22bindings")
+

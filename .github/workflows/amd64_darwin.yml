@@ -5,40 +5,95 @@ on:
   workflow_call:
     inputs:
       os:
-        default: macos-latest
+        default: macos-15-intel
         required: false
         type: string
       release:
-        default: https://github.com/VictorMiasnikov/cm3/releases/download/d5.11.9-ZZYYXX-20240328_15-35
+        default: https://github.com/VictorMiasnikov/cm3/releases/download/d5.12.3-ZZYYXX-20261107
         required: false
         type: string
       bootstrap:
-        default: cm3-boot-AMD64_LINUX-None.tar.xz
+        default: cm3-boot-AMD64_DARWIN-d5.12.3-ZZYYXX-20261107.tar.xz
         required: false
         type: string
 
 jobs:
   build-and-test:
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 45
+    timeout-minutes: 180
 
     strategy:
       fail-fast: false
       matrix:
-        backend: [c, gcc]
+#       backend: [c, gcc]
+        backend: [c]
 
     env:
       CM3_TARGET: AMD64_DARWIN
 
     steps:
-    - name: Install prerequisites
+    # Homebrew no longer has bottles for Intel macOS, so a brew install here
+    # compiled ~17 formulae from source (40 minutes).  MacPorts ships binary
+    # archives for Intel macOS, so the X11 libraries install in seconds;
+    # CMake and Ninja still come from PyPI wheels.
+    - name: Install prerequisites (MacPorts)
       run: |
-        brew update
-        brew install libxaw libxft ninja xquartz
+        # 1. Install MacPorts (provides binary packages for Intel macOS)
+        curl -fLO https://github.com/macports/macports-base/releases/download/v2.10.5/MacPorts-2.10.5-15-Sequoia.pkg
+        sudo installer -pkg MacPorts-2.10.5-15-Sequoia.pkg -target /
+
+        # 2. Install XQuartz for the X11 display server
+        curl -fLO https://github.com/XQuartz/XQuartz/releases/download/XQuartz-2.8.5/XQuartz-2.8.5.pkg
+        sudo installer -pkg XQuartz-2.8.5.pkg -target /
+
+        # 3. Add MacPorts and XQuartz to PATH and PKG_CONFIG_PATH
+        echo "/opt/local/bin" >> $GITHUB_PATH
+        echo "/opt/X11/bin" >> $GITHUB_PATH
+        echo "PKG_CONFIG_PATH=/opt/local/lib/pkgconfig:/opt/X11/lib/pkgconfig" >> $GITHUB_ENV
+
+        # 4. Initialize MacPorts and install X11 libraries (downloads binaries, fast!)
+        sudo /opt/local/bin/port selfupdate
+        sudo /opt/local/bin/port install xorg-libXaw Xft2
+
+        # 5. Install CMake and Ninja from PyPI
+        python3 -m venv "$RUNNER_TEMP/tools"
+        "$RUNNER_TEMP/tools/bin/pip" install --quiet cmake ninja
+        echo "$RUNNER_TEMP/tools/bin" >> $GITHUB_PATH
+
+    # --- Alternative: bare XQuartz (no MacPorts) ------------------------
+    # - name: Install prerequisites
+    #   run: |
+    #     # 1. Install XQuartz (includes libXft, libXaw, and X11 server)
+    #     curl -fLO https://github.com/XQuartz/XQuartz/releases/download/XQuartz-2.8.5/XQuartz-2.8.5.pkg
+    #     sudo installer -pkg XQuartz-2.8.5.pkg -target /
+    #
+    #     # 2. Point pkg-config and compilers to XQuartz libraries
+    #     echo "/opt/X11/bin" >> $GITHUB_PATH
+    #     echo "PKG_CONFIG_PATH=/opt/X11/lib/pkgconfig" >> $GITHUB_ENV
+    #     echo "LDFLAGS=-L/opt/X11/lib" >> $GITHUB_ENV
+    #     echo "CPPFLAGS=-I/opt/X11/include" >> $GITHUB_ENV
+    #
+    #     # 3. Install CMake and Ninja from PyPI
+    #     python3 -m venv "$RUNNER_TEMP/tools"
+    #     "$RUNNER_TEMP/tools/bin/pip" install --quiet cmake ninja
+    #     echo "$RUNNER_TEMP/tools/bin" >> $GITHUB_PATH
+
+    # --- Alternative: Homebrew ------------------------------------------
+    # Homebrew no longer has bottles for Intel macOS, so a brew install here
+    # compiled ~17 formulae from source (40 minutes).  This job builds
+    # headless and takes CMake and Ninja from PyPI wheels; the GUI packages
+    # are built on ARM64_DARWIN, where bottles exist.
+    # - name: Install prerequisites
+    #   run: |
+    #     brew update
+    #     brew install xquartz libxft libxaw
+    #     python3 -m venv "$RUNNER_TEMP/tools"
+    #     "$RUNNER_TEMP/tools/bin/pip" install --quiet cmake ninja
+    #     echo "$RUNNER_TEMP/tools/bin" >> $GITHUB_PATH
 
     - name: Define install location
       run: |
-        echo CM3_INSTALL="$(pwd)/../install" >> $GITHUB_ENV
+        echo "CM3_INSTALL=$(dirname "$PWD")/install" >> $GITHUB_ENV
 
     - name: Install bootstrap release
       run: |
@@ -50,23 +105,50 @@ jobs:
         echo "${CM3_INSTALL}/bin" >> $GITHUB_PATH
 
     - name: Fetch sources
-      uses: actions/checkout@v2
+      uses: actions/checkout@v7
 
-    - name: Build all the things
+    - name: Build everything
       run: |
-        scripts/concierge.py full-upgrade --backend "${{ matrix.backend }}" headless -m3gdb
+        cm3 -version
+        scripts/concierge.py full-upgrade --backend "${{ matrix.backend }}" all -m3gdb
+        cm3 -version
+
+    # m3linker rejects a link that mixes ex_frame and ex_stack units (#1681).
+    - name: Check that a link mixing exception-handling models is rejected
+      run: |
+        python3 scripts/ci/eh-model-mix.py
 
     - name: Run compiler validation suite
       continue-on-error: true
       run: |
-        cm3 -DHTML
+        python3 ../../scripts/m3tests-shard.py
       working-directory: m3-sys/m3tests
 
     - name: Generate test report
-      uses: dorny/test-reporter@v1
+      uses: dorny/test-reporter@v3
       with:
         name: ${{ format('m3tests ({0}, {1})', env.CM3_TARGET, matrix.backend) }}
         fail-on-error: false
         max-annotations: 49
         path: m3-sys/m3tests/m3tests-results.xml
         reporter: java-junit
+
+    - name: Check m3tests against known failures
+      if: ${{ !cancelled() }}
+      run: |
+        python3 m3-sys/m3tests/check-results.py m3-sys/m3tests/m3tests-results.xml "m3-sys/m3tests/known-failures/${CM3_TARGET}-${{ matrix.backend }}"
+
+    - name: Package build artifacts
+      run: |
+        ARCHIVE_NAME="cm3-${{ env.CM3_TARGET }}-${{ matrix.backend }}.tar.xz"
+        echo "Creating archive $ARCHIVE_NAME from ${CM3_INSTALL}..."
+        tar -cJf "$ARCHIVE_NAME" -C "${CM3_INSTALL}" .
+        echo "ARCHIVE_NAME=$ARCHIVE_NAME" >> $GITHUB_ENV
+
+    - name: Upload build artifacts
+      uses: actions/upload-artifact@v6
+      with:
+        name: cm3-build-${{ env.CM3_TARGET }}-${{ matrix.backend }}
+        path: ${{ env.ARCHIVE_NAME }}
+        if-no-files-found: error
+        retention-days: 77

@@ -91,6 +91,8 @@ REVEAL T = Public BRANDED "Codex86.T" OBJECT
         CBWOp := CBWOp;
         lock_exchange := lock_exchange;
         lock_compare_exchange := lock_compare_exchange;
+        lock_exchange_add := lock_exchange_add;
+        lock_or_top_of_stack := lock_or_top_of_stack;
         write_lock_prefix := write_lock_prefix;
         pushOp := pushOp;
         popOp := popOp;
@@ -452,12 +454,41 @@ PROCEDURE subtract_double(t: T; READONLY destA, srcA: ARRAY OperandPart OF Opera
     t.binOp(Op.oSBB, destA[1], srcA[1]);
   END subtract_double;
 
+(* A 64-bit compare leaves flags for the caller's one conditional jump or
+   setcc, which may be signed (L, LE, G, GE) or unsigned (B, BE, A, AE):
+   callers use either on the same operands (check_range's "0 <= x <= b"
+   is an unsigned compare of a signed value).  When the high words differ
+   their CMP decides, under either kind of condition.  When they are equal
+   the low words decide, but as unsigned numbers: their CMP's CF and ZF are
+   right, while SF and OF compare them as signed, so a signed condition was
+   wrong whenever exactly one low word had its top bit set (e.g. 2^31 <= 1000
+   was TRUE).  rebuild_compare_flags makes SF and OF agree with CF, so the
+   flags are right for both kinds of condition. *)
+
+PROCEDURE rebuild_compare_flags(t: T; end_label: Label) =
+  (* After the low words' CMP: if they were equal, the flags (ZF=1, CF=SF=
+     OF=0) are already right.  Otherwise set CF=SF=1 for below, CF=SF=0 for
+     above, with ZF=OF=0, through EAX, which PUSH and POP, which do not
+     touch the flags, preserve:
+       SBB EAX,EAX   -1 if below, else 0
+       OR  EAX,1     -1 or 1
+       ADD EAX,EAX   -2: CF=1 SF=1; 2: CF=0 SF=0; ZF=0 OF=0 in both *)
+  BEGIN
+    t.brOp(Cond.E, end_label);
+    t.pushOp(t.reg[EAX]);
+    t.binOp(Op.oSBB, t.reg[EAX], t.reg[EAX]);
+    t.immOp(Op.oOR, t.reg[EAX], TOne);
+    t.binOp(Op.oADD, t.reg[EAX], t.reg[EAX]);
+    t.popOp(t.reg[EAX]);
+  END rebuild_compare_flags;
+
 PROCEDURE compare_double_immediate(t: T; READONLY destA: ARRAY OperandPart OF Operand; immA: ARRAY OperandPart OF TIntN.T) =
   VAR end_label := t.reserve_labels(1, TRUE);
   BEGIN
     t.immOp(Op.oCMP, destA[1], immA[1]);
     t.brOp(Cond.NE, end_label);
     t.immOp(Op.oCMP, destA[0], immA[0]);
+    rebuild_compare_flags(t, end_label);
     t.set_label(end_label);
   END compare_double_immediate;
 
@@ -467,6 +498,7 @@ PROCEDURE compare_double(t: T; READONLY destA, srcA: ARRAY OperandPart OF Operan
     t.binOp(Op.oCMP, destA[1], srcA[1]);
     t.brOp(Cond.NE, end_label);
     t.binOp(Op.oCMP, destA[0], srcA[0]);
+    rebuild_compare_flags(t, end_label);
     t.set_label(end_label);
   END compare_double;
 
@@ -668,7 +700,9 @@ PROCEDURE binOp1 (t: T; op: Op; READONLY dest, src: Operand) =
       build_modrm(t, src, dest, ins);
       ins.opcode := opcode[op].rrm + 1;
     ELSE
-      <* ASSERT src.loc = OLoc.register AND CG_Bytes[src.mvar.mvar_type] = 4 *>
+      (* A register is 32 bits; its mvar describes no memory (it may still
+         name the 64-bit value it is half of, after SplitOperand). *)
+      <* ASSERT src.loc = OLoc.register *>
       build_modrm(t, dest, src, ins);
       ins.opcode := opcode[op].rmr + 1;
     END;
@@ -886,6 +920,46 @@ PROCEDURE lock_compare_exchange (t: T; READONLY dest, src: Operand; type: Type) 
 
   END lock_compare_exchange;
 
+PROCEDURE lock_exchange_add (t: T; READONLY dest, src: Operand; type: Type) =
+(* LOCK XADD [dest], src: the memory dest points to gets its value plus
+   src's, and src gets the value it had. *)
+  VAR opcode := 16_C1;
+  BEGIN
+    Mn(t, "LOCK XADD ");  MnOp(t, dest);  MnOp(t, src);
+
+    <* ASSERT dest.loc = OLoc.register *>
+    <* ASSERT src.loc = OLoc.register *>
+    <* ASSERT dest.reg[0] # ESP AND dest.reg[0] # EBP *>
+
+    t.write_lock_prefix();
+
+    CASE type OF
+      | Type.Int8, Type.Word8 =>
+          <* ASSERT src.reg[0] IN RegistersForByteOperations *>
+          DEC(opcode);
+      | Type.Int16, Type.Word16 => t.obj.append(Seg.Text, 16_66, 1); (* 16 bit size prefix *)
+      | Type.Int32, Type.Word32, Type.Addr => (* nothing *)
+      ELSE
+        Err(t, "invalid type in lock_exchange_add");
+    END;
+
+    writecode(t, Instruction{escape := TRUE, opcode := opcode, mrm_present := TRUE,
+                             modrm := src.reg[0] * 8 + dest.reg[0]});
+  END lock_exchange_add;
+
+PROCEDURE lock_or_top_of_stack (t: T) =
+(* LOCK OR DWORD PTR [ESP], 0: a full memory barrier, as MFENCE is, that
+   needs no SSE2 and changes no memory or register.  (It changes the
+   flags.) *)
+  BEGIN
+    Mn(t, "LOCK OR DWORD PTR [ESP], 0");
+    t.write_lock_prefix();
+    writecode(t, Instruction{opcode := 16_83, mrm_present := TRUE,
+                             modrm := 16_0C, (* mod 0, /1 (OR), r/m SIB *)
+                             sib_present := TRUE, sib := 16_24, (* [ESP] *)
+                             imm := 0, imsize := 1});
+  END lock_or_top_of_stack;
+
 PROCEDURE lock_exchange (t: T; READONLY dest, src: Operand; type: Type) =
   VAR opcode := 16_87;
   BEGIN
@@ -1041,6 +1115,12 @@ PROCEDURE movImmT (t: T; READONLY dest: Operand; imm: TIntN.T) =
     END;
     IF dest.loc # OLoc.register THEN
       <* ASSERT dest.loc = OLoc.mem *>
+      (* MOV r/m, imm stores at most 4 bytes; a 64-bit operand is split
+         into its halves first (movOp). *)
+      IF CG_Bytes[dest.mvar.mvar_type] > 4 THEN
+        Err(t, "movImmT: immediate store to memory of "
+          & Target.TypeNames[dest.mvar.mvar_type] & " is not split");
+      END;
       ins.opcode := 16_C6;
       get_op_size(dest.mvar.mvar_type, ins);
       build_modrm(t, dest, t.opcode[0], ins);
@@ -1490,18 +1570,20 @@ PROCEDURE build_modrm (t: T; READONLY mem, reg: Operand;  VAR ins: Instruction) 
       INC(offset, mem.mvar.var.offset);
       fully_known := TRUE;
     END;
+    (* r/m 101 is [disp32] with mod 00 (a global, relocated by the linker),
+       and [EBP+disp] with mod 01 or 10 (a temp).  There is no [EBP] form
+       without a displacement, so a temp at offset 0, such as a local of
+       no size, still needs a disp8 of 0 (#1677). *)
     ins.modrm := reg.reg[0] * 8 + EBP;
-    IF (NOT fully_known) OR (offset # 0) THEN
-      ins.disp := offset;
-      IF (NOT fully_known) OR (offset > 16_7F) OR (offset < -16_80) THEN
-        ins.dsize := 4;
-        IF fully_known THEN
-          INC (ins.modrm, 16_80);
-        END;
-      ELSE
-        ins.dsize := 1;
-        INC (ins.modrm, 16_40);
-      END
+    ins.disp := offset;
+    IF (NOT fully_known) OR (offset > 16_7F) OR (offset < -16_80) THEN
+      ins.dsize := 4;
+      IF fully_known THEN
+        INC (ins.modrm, 16_80);
+      END;
+    ELSE
+      ins.dsize := 1;
+      INC (ins.modrm, 16_40);
     END;
   END build_modrm;
 
@@ -2412,12 +2494,15 @@ END;
 PROCEDURE find_flit (<*UNUSED*> t: T;  READONLY flarr: FloatBytes;
                      size: INTEGER;
                      used: FLiteral; VAR loc: ByteOffset): BOOLEAN =
+  (* A literal is shared only with one of the same size: a REAL's slot
+     holds 4 bytes, and a LONGREAL read from it takes the next literal's
+     bytes as its upper half. *)
   VAR i: CARDINAL;
   BEGIN
     WHILE used # NIL DO
       i := 0;
       WHILE (i < size) AND (flarr[i] = used.arr[i]) DO INC (i); END;
-      IF (i = size) THEN
+      IF (i = size) AND (used.flit_size = size) THEN
         loc := used.loc;
         RETURN TRUE;
       END;

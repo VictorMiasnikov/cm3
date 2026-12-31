@@ -8,7 +8,7 @@
 
 MODULE PackedType;
 
-IMPORT M3, CG, Word, Type, TypeRep, Error, Expr, Target;
+IMPORT M3, CG, Word, Type, TypeRep, Error, Expr, Target, TInt;
 IMPORT M3Buf, Token, IntegerExpr, Scanner, TipeDesc;
 IMPORT NamedType;
 
@@ -135,6 +135,41 @@ PROCEDURE Check (p: P) =
      RETURN;
     END;
     
+    IF baseInfo.isTraced THEN
+      (* A CM3 restriction, as the language allows: "The values allowed
+         for n are implementation-dependent.  An illegal value for n is a
+         static error" (2.2.5).  For a type that is or contains a traced
+         reference no value is allowed.
+
+         A traced reference is to be, wherever it is, a whole value of a
+         reference type: in memory an aligned word that the type of its
+         variable says is a reference, and in generated code a value of
+         reference type, never some of the bits of something else.  The
+         collector's maps, the barriers on loads and stores of
+         references, and an exact account of the references in a frame
+         all rest on that.
+
+         Packing cannot move a reference off its word, a scalar being
+         kept from crossing one (IsStraddleFree), so it gains nothing but
+         the bits after the last word.  And a packed type is handled by
+         its bits.  A field  BITS 68 FOR RECORD r: REFANY;  n: BITS 4 FOR
+         [0 .. 15] END  is not whole bytes, and is read and written as
+         bits, r with it.  A field  BITS 64 FOR REFANY  is laid out as a
+         REFANY is, but its class is Packed, which the tests for a
+         reference do not look through: Expr.LoadNeedsBarrier gave a load
+         of it no barrier.  To admit such types every one of those tests,
+         and every load, store, copy and comparison of a structure, would
+         have to tell the references in a packed type from its bits.
+         There are none to tell. *)
+      Error.Msg
+        ("CM3 restriction: 'BITS' cannot be applied to a type that is or "
+         & "contains a traced reference (2.2.5).");
+      p.newSize := baseInfo.size;
+      p.info := baseInfo;
+      p.info.class := Type.Class.Packed;
+      RETURN;
+    END;
+
     IF (p.sizeE # NIL) THEN
       Expr.TypeCheck (p.sizeE, cs);
       e := Expr.ConstValue (p.sizeE);
@@ -172,9 +207,7 @@ PROCEDURE IsStraddleFree
       sz: INTEGER;
   BEGIN
     IF IsEltOrField THEN (* The BITS FOR affects allocation. *)  
-      IF p.info.lazyAligned THEN z0 := offset DIV Target.Byte * Target.Byte;
-      ELSE z0 := offset DIV Target.Word.align * Target.Word.align;
-      END;
+      z0 := offset DIV Target.Word.align * Target.Word.align;
       sz := GetPackedSize (p);
       IF (offset + sz) <= (z0 + Target.Word.size)
       THEN (* The entire thing fits in a word. *) 
@@ -221,8 +254,30 @@ PROCEDURE InitCoster (p: P;  zeroed: BOOLEAN): INTEGER =
 
 (* Externally dispatched-to: *) 
 PROCEDURE GenInit (p: P;  zeroed: BOOLEAN) =
+  (* An ordinal's initial value is stored in the packed type's bits, not in
+     its base type's: BITS 4 FOR [1 .. 10] is a byte unpacked, and storing a
+     byte would write the four bits after it, past the end of an array or
+     record whose last element or field it is.  Other base types initialize
+     their own pieces (a record its fields, an array its elements), or have
+     the packed type's size. *)
+  VAR min, max, v: Target.Int;  info: Type.Info;
   BEGIN
-    Type.InitValue (p.baseType, zeroed);  (* BUG!! *)
+    IF Type.IsOrdinal (p.baseType)
+      AND Type.GetBounds (p.baseType, min, max) THEN
+      EVAL Type.CheckInfo (p.baseType, info);
+      IF TInt.LT (TInt.Zero, min) OR TInt.LT (max, TInt.Zero) THEN
+        v := min;
+      ELSIF zeroed THEN
+        CG.Discard (CG.Type.Addr);
+        RETURN;
+      ELSE
+        v := TInt.Zero;
+      END;
+      CG.Load_integer (info.stk_type, v);
+      CG.Store_indirect (info.stk_type, 0, p.newSize);
+    ELSE
+      Type.InitValue (p.baseType, zeroed);
+    END;
   END GenInit;
 
 (* Externally dispatched-to: *) 

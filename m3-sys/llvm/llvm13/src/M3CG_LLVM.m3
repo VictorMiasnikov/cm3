@@ -1717,13 +1717,21 @@ PROCEDURE declare_raises (self: U; n: Name) =
     INC(procRef.raisesIdx);
   END declare_raises;
 
-PROCEDURE declare_object (self: U; t, super: TypeUID; brand: TEXT;  traced: BOOLEAN; n_fields, n_methods: INTEGER; field_size: BitSize; superTypeName : Name) =
+PROCEDURE declare_object (self               : U;
+                          t, super           : TypeUID;
+                          brand              : TEXT;
+                          traced             : BOOLEAN;
+                          n_fields, n_methods: INTEGER;
+                          field_size         : BitSize;
+                          field_offset       : INTEGER;
+                          method_offset      : INTEGER;
+                          super_typename     : Name     ) =
   VAR
     objectRef,parentRef : ObjectDebug;
     superObj : REFANY;
     found : BOOLEAN;
   BEGIN
-    objectRef := NEW(ObjectDebug, tUid := t, superType := super, brand := brand, traced := traced, numFields := n_fields, numMethods := n_methods, fieldSize := VAL(field_size,LONGINT), bitSize := VAL(field_size,LONGINT), align := ptrBits, opaque := FALSE, eltTypeName := superTypeName);
+    objectRef := NEW(ObjectDebug, tUid := t, superType := super, brand := brand, traced := traced, numFields := n_fields, numMethods := n_methods, fieldSize := VAL(field_size,LONGINT), bitSize := VAL(field_size,LONGINT), align := ptrBits, opaque := FALSE, eltTypeName := super_typename);
     objectRef.fields := NEW(REF ARRAY OF FieldDebug,n_fields);
     objectRef.methods := NEW(REF ARRAY OF MethodDebug,n_methods);
     objectRef.fieldIndex := 0;
@@ -2320,7 +2328,8 @@ PROCEDURE init_float (self: U;  o: ByteOffset;  READONLY f: Target.Float) =
 PROCEDURE import_procedure (self: U;  n: Name;  n_params: INTEGER;
                             return_type: Type;  cc: CallingConvention;
                             <*UNUSED*>returnTypeid : TypeUID;
-                            <*UNUSED*>returnTypename : Name): Proc =
+                            <*UNUSED*>returnTypename : Name;
+                            <*UNUSED*>external : BOOLEAN): Proc =
   VAR
     p : LvProc := NewProc(self,n,n_params,return_type,-1,cc,FALSE,NIL);
     name : TEXT;
@@ -3346,18 +3355,16 @@ PROCEDURE ConvertFloat(t : RType; f : Target.Float) : LLVM.ValueRef =
   BEGIN
     realTy := LLvmType(t);
     IF t = Type.Reel OR t = Type.LReel THEN
-      result := LLVM.LLVMConstReal(realTy,FLOAT(f.fraction,LONGREAL));
+      result := LLVM.LLVMConstReal(realTy,TFloat.ToLongreal(f));
     ELSE (*Type.XReel*)
       IF Target.Extended.size = 64 THEN
         (* extended is same as longreal *)
-        result := LLVM.LLVMConstReal(realTy,FLOAT(f.fraction,LONGREAL));
+        result := LLVM.LLVMConstReal(realTy,TFloat.ToLongreal(f));
       ELSE
         (* extended is 128 bits *)
-        (* fixme - not in debuginfo *)
-        (*
-        result := LLVM.LLVMConstQuad(globContext,ADR(f.fraction));
-        *)
-        result := LLVM.LLVMConstReal(realTy,FLOAT(f.fraction,LONGREAL));
+        (* fixme - not in debuginfo, and rounded to LONGREAL: the
+           bindings' Quad is not what LLVMConstQuad takes *)
+        result := LLVM.LLVMConstReal(realTy,TFloat.ToLongreal(f));
       END;
     END;
     RETURN result;
@@ -3470,7 +3477,9 @@ PROCEDURE CompareVal(a,b : LLVM.ValueRef; op : CompareOp; t : Type) : LLVM.Value
     ELSE
       CASE op OF
       | CompareOp.EQ => topr := LLVM.RealPredicate.OEQ;
-      | CompareOp.NE => topr := LLVM.RealPredicate.ONE;
+      | CompareOp.NE => topr := LLVM.RealPredicate.UNE;
+        (* ^unordered or not equal: x # y is NOT (x = y), and is TRUE
+           when either is a NaN.  It was ONE, FALSE for a NaN. *)
       | CompareOp.GT => topr := LLVM.RealPredicate.OGT;
       | CompareOp.GE => topr := LLVM.RealPredicate.OGE;
       | CompareOp.LT => topr := LLVM.RealPredicate.OLT;

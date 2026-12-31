@@ -410,6 +410,11 @@ PROCEDURE find (t: T; stackp: CARDINAL;
             t.parent.proc_reguse[EBX] := TRUE;
           ELSIF i = 1 AND done[0] = FALSE THEN
             to[i] := pickreg(t, set - RegSet{to[0]}, hintaddr);
+          ELSIF i = 0 AND size = 2 AND in[1] # -1 THEN
+            (* Not the register that already holds the high half: the loop
+               keeps it for part 1 below, and the low half would then share
+               it, and the swap below would be given register -1. *)
+            to[i] := pickreg(t, set - RegSet{in[1]}, hintaddr);
           ELSE
             to[i] := pickreg(t, set, hintaddr);
           END;
@@ -455,7 +460,7 @@ PROCEDURE find (t: T; stackp: CARDINAL;
 
       (* If it is in a temporary variable and can stay there, leave it *)
 
-      IF force = Force.anytemp AND t.reguse[to[0]].stackp # -1 AND t.reguse[in[size - 1]].stackp # -1
+      IF force = Force.anytemp AND t.reguse[to[0]].stackp # -1 AND t.reguse[to[size - 1]].stackp # -1
             AND op.loc = OLoc.mem
             AND op.mvar.var.stack_temp THEN
         RETURN;
@@ -469,7 +474,9 @@ PROCEDURE find (t: T; stackp: CARDINAL;
       IF size = 2 THEN
         VAR do_loads := FALSE;
         BEGIN
-          IF NOT done[0] AND NOT done[1] AND in[0] = to[1] AND in[1] = to[0] THEN
+          IF in[0] = -1 OR in[1] = -1 THEN
+            (* a half is in no register: there is nothing to swap *)
+          ELSIF NOT done[0] AND NOT done[1] AND in[0] = to[1] AND in[1] = to[0] THEN
             do_loads := TRUE;
             done[0] := TRUE;
             done[1] := TRUE;
@@ -679,7 +686,10 @@ PROCEDURE get_temp (t: T; stackp: CARDINAL) =
     t.vstack[stackp].mvar.var.stack_temp := TRUE;
     CASE op.loc OF
       | OLoc.imm =>
-        t.cg.movImmT(t.vstack[stackp], op.imm);
+        (* movOp stores an immediate of a 64-bit type a 32-bit half at a
+           time; there is no MOV of an 8-byte immediate to memory (#1709,
+           #1716). *)
+        t.cg.movOp(t.vstack[stackp], op);
       | OLoc.register =>
         mvar := t.vstack[stackp].mvar;                  (* temporarily save away *)
         t.vstack[stackp].mvar.mvar_type := Type.Word32; (* temporarily make it register sized *)
@@ -957,6 +967,14 @@ PROCEDURE push (t: T; READONLY src_mvar: MVar) =
     INC(t.stacktop);
   END push;
 
+PROCEDURE Overlaps (READONLY a, b: MVar): BOOLEAN =
+(* Do a and b share a byte of the same variable? *)
+  BEGIN
+    RETURN a.var # NIL AND a.var = b.var
+       AND a.mvar_offset < b.mvar_offset + CG_Bytes[b.mvar_type]
+       AND b.mvar_offset < a.mvar_offset + CG_Bytes[a.mvar_type];
+  END Overlaps;
+
 PROCEDURE pop (t: T; READONLY dest_mvar: MVar) =
   VAR indreg: Regno;
       dest_mvarA: ARRAY OperandPart OF MVar;
@@ -1013,10 +1031,12 @@ PROCEDURE pop (t: T; READONLY dest_mvar: MVar) =
         ELSE
           sweep(t, dest_mvar);
 
+          (* A register that holds a copy of any byte stored here holds
+             it no longer, whatever type it was loaded as: a packed
+             record's byte stored as Int8 after it was loaded as Word8
+             must not be read back from the old Word8 copy. *)
           FOR i := 0 TO NRegs DO
-            IF t.reguse[i].last_store = dest_mvar
-                OR t.reguse[i].last_store = dest_mvarA[0]
-                OR t.reguse[i].last_store = dest_mvarA[destSize - 1] THEN
+            IF Overlaps (t.reguse[i].last_store, dest_mvar) THEN
               t.reguse[i].last_store := NoStore;
             END;
           END;
@@ -1676,6 +1696,24 @@ PROCEDURE dorotate (t: T; type: IType): BOOLEAN =
     RETURN TRUE;
   END dorotate;
 
+PROCEDURE ClearIfFullWidth (t: T; mask, count: CARDINAL; type: IType) =
+(* The mask has just been shifted left by the count in ECX: (~0) << count.
+   x86 takes a shift count modulo the width, so a count of the full width
+   (Word.Extract (x, 0, BITSIZE (x)), Long.Insert (x, y, 0, 64)) left the
+   mask ~0, where it should be 0, and the field extracted was 0 (m3tests
+   p137, p329).  Clear the mask when the count is the width or more. *)
+  VAR width: TIntN.T;  keep: Label;
+  BEGIN
+    IF NOT TIntN.FromHostInteger(IntType[UnsignedType[type]].size, Target.Integer.bytes, width) THEN
+      Err(t, "ClearIfFullWidth: failed to convert the width to a target integer");
+    END;
+    keep := t.cg.reserve_labels(1, TRUE);
+    t.cg.immOp(Op.oCMP, t.vstack[count], width);
+    t.cg.brOp(Cond.B, keep);
+    t.cg.binOp(Op.oXOR, t.vstack[mask], t.vstack[mask]);
+    t.cg.set_label(keep);
+  END ClearIfFullWidth;
+
 PROCEDURE doextract (t: T; type: IType; sign_extend: BOOLEAN) =
 (*
  *  T extract(T value, UINT32 offset, UINT32 count) 
@@ -1782,6 +1820,7 @@ PROCEDURE doextract (t: T; type: IType; sign_extend: BOOLEAN) =
       t.cg.immOp(Op.oSHL, t.vstack[mask], t.vstack[count].imm);
     ELSE
       t.cg.unOp(Op.oSHL, t.vstack[mask]); (* shift by ECX *)
+      ClearIfFullWidth(t, mask, count, type);
     END;
 
     (* done with count *)
@@ -1862,10 +1901,6 @@ PROCEDURE doextract_n (t: T; type: IType; sign_extend: BOOLEAN; count: CARDINAL)
          op_offset = t.vstack[stack_offset],
          op_value = t.vstack[stack_value] DO
 
-      IF sign_extend AND op_offset.loc # OLoc.imm THEN
-        Err(t, "doextract: sign_extend requires constant offset/count");
-      END;
-
       IF op_offset.loc = OLoc.imm THEN
         IF NOT TIntN.ToHostInteger(op_offset.imm, offset) THEN
           Err(t, "doextract_n: failed to convert to host integer");
@@ -1881,8 +1916,20 @@ PROCEDURE doextract_n (t: T; type: IType; sign_extend: BOOLEAN; count: CARDINAL)
       t.cg.unOp(Op.oSHR, op_value); (* shift by ECX *)
 
       IF count < typeBitSize THEN
-        TWordN.Shift(max, count - typeBitSize, andval);
-        t.cg.immOp(Op.oAND, op_value, andval);
+        IF sign_extend THEN
+          (* The field is now the low count bits: shift it to the top and
+             back, arithmetically.  The count is a constant even where the
+             offset is not (a signed packed element at a subscript known
+             only at run time, m3tests p331). *)
+          IF NOT TIntN.FromHostInteger(typeBitSize - count, Target.Integer.bytes, andval) THEN
+            Err(t, "doextract_n: failed to convert " & Fmt.Int(typeBitSize) & " - count to target integer");
+          END;
+          t.cg.immOp(Op.oSHL, op_value, andval);
+          t.cg.immOp(Op.oSAR, op_value, andval);
+        ELSE
+          TWordN.Shift(max, count - typeBitSize, andval);
+          t.cg.immOp(Op.oAND, op_value, andval);
+        END;
       END;
 
       newdest(t, op_value);
@@ -2041,6 +2088,7 @@ PROCEDURE doinsert (t: T; type: IType) =
 
     IF t.vstack[count].loc = OLoc.register THEN
       t.cg.unOp(Op.oSHL, t.vstack[mask]); (* shift by ECX *)
+      ClearIfFullWidth(t, mask, count, type);
     ELSE
       t.cg.immOp(Op.oSHL, t.vstack[mask], t.vstack[count].imm);
     END;
@@ -2532,7 +2580,10 @@ PROCEDURE domaxmin (t: T; type: ZType; maxmin: MaxMin) =
     discard(t, 1);
   END domaxmin;
 
-PROCEDURE fltoint (t: T; mode: FlToInt; <*UNUSED*>type: Type) =
+PROCEDURE fltoint (t: T; mode: FlToInt; type: Type) =
+  (* A LONGINT result (Int64, Word64) is stored with the 64-bit FISTP; it
+     used to be stored with the 32-bit one whatever the type, leaving an
+     Int32 where an Int64 was wanted. *)
   VAR status: x86Var;
       statusop, newstat: Operand;
       statreg: Regno;
@@ -2566,9 +2617,13 @@ PROCEDURE fltoint (t: T; mode: FlToInt; <*UNUSED*>type: Type) =
     t.cg.memFOp(FOp.fLDCW, newstat.mvar);
 
     discard(t, 1);
-    pushnew(t, Type.Int32, Force.mem);
-
-    t.cg.memFOp(FOp.fISTP, t.vstack[pos(t, 0, "fltoint")].mvar);
+    IF TypeIs64(type) THEN
+      pushnew(t, Type.Int64, Force.mem);
+      t.cg.memFOp(FOp.fISTP64, t.vstack[pos(t, 0, "fltoint")].mvar);
+    ELSE
+      pushnew(t, Type.Int32, Force.mem);
+      t.cg.memFOp(FOp.fISTP, t.vstack[pos(t, 0, "fltoint")].mvar);
+    END;
 
     t.cg.noargOp(Op.oWAIT);
     t.cg.noargFOp(FOp.fNCLEX);
@@ -2590,7 +2645,12 @@ PROCEDURE inttoflt (t: T) =
         find(t, stack0, Force.mem);
       END;
 
-      t.cg.memFOp(FOp.fILD, stop0.mvar);
+      IF TypeIs64(stop0.optype) THEN
+        (* a LONGINT, in two words: the 64-bit FILD *)
+        t.cg.memFOp(FOp.fILD64, stop0.mvar);
+      ELSE
+        t.cg.memFOp(FOp.fILD, stop0.mvar);
+      END;
       IF stop0.mvar.var.stack_temp THEN
         t.parent.free_temp(stop0.mvar.var);
       END;

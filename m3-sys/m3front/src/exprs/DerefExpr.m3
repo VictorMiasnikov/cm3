@@ -105,21 +105,12 @@ PROCEDURE NeedsAddress (<*UNUSED*> p: P) =
   END NeedsAddress;
 
 PROCEDURE Prep (p: P) =
-  VAR info: Type.Info;
   BEGIN
     Expr.Prep (p.a);
-    IF Host.doIncGC THEN
-      EVAL Type.CheckInfo (p.type, info);
-      IF info.isTraced THEN
-        CASE info.class OF
-        | Type.Class.Object, Type.Class.Opaque, Type.Class.Ref =>
-          Compile (p, StaticOnly := FALSE);
-          RunTyme.EmitCheckLoadTracedRef ();
-          p.tmp := CG.Pop ();
-        ELSE
-          (* no check *)
-        END
-      END
+    IF Expr.LoadNeedsBarrier (NIL, p.type) THEN
+      Compile (p, StaticOnly := FALSE);
+      RunTyme.EmitCheckLoadTracedRef ();
+      p.tmp := CG.Pop ();
     END
   END Prep;
 
@@ -134,6 +125,11 @@ PROCEDURE Compile (p: P; StaticOnly: BOOLEAN) =
       RETURN;
     END;
     Expr.Compile (p.a, StaticOnly);
+    (* A scalar referent is represented as its type less any BITS FOR
+       (RepTypeOf): NEW allocates that and an assignment stores that, so
+       that is what is loaded.  With BITS 16 FOR [-100 .. 100] eight bits
+       were stored and sixteen loaded. *)
+    IF NOT Type.IsStructured (t) THEN t := Type.StripPacked (t) END;
     EVAL Type.CheckInfo (t, info);
     CG.ForceStacked ();
     (* ^'cause alignment applies to the referent, not the pointer*)

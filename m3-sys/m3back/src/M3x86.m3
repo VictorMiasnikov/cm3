@@ -39,6 +39,18 @@ Call_t = RECORD
   param_size := 0;
   static_link: x86Var := NIL;
   next: REF Call_t := NIL;
+  proc: x86Proc := NIL;       (* a direct call: the procedure called *)
+  c_records := FALSE;         (* the call follows C's rules for records (CRecordRules) *)
+  n_params := 0;              (* the parameters popped so far (pop_param, pop_struct) *)
+  result_ptr: x86Var := NIL;  (* proc.c_result # 0: the result's hidden pointer, not passed *)
+END;
+
+(* A record, fixed array or set declared in this unit, for C's rules
+   (CRecordRules).  declare_set declares only a set; pop_struct sees only
+   sets wider than a word. *)
+StructInfo = REF RECORD
+  is_record: BOOLEAN;  (* else a fixed array or a set *)
+  size: BitSize;
 END;
 
 REVEAL
@@ -51,6 +63,7 @@ REVEAL
         debug           := FALSE;
         Err             : ErrorHandler := NIL;
         runtime         : IntRefTbl.T := NIL;  (* Name -> RuntimeHook *)
+        structs         : IntRefTbl.T := NIL;  (* TypeUID -> StructInfo *)
         textsym         := 0;
         init_varstore   : x86Var := NIL;
         init_count      := 0;
@@ -334,6 +347,8 @@ PROCEDURE begin_unit (u: U;  optimize : INTEGER) =
     u.reportlabel := u.cg.reserve_labels(1);
     u.usedfault := FALSE;
 
+    u.structs := NEW (IntRefTbl.Default).init (64);
+
     FOR b := FIRST (u.builtins) TO LAST (u.builtins) DO
       u.builtins [b] := NIL;
     END;
@@ -422,6 +437,17 @@ PROCEDURE set_source_line (u: U; line: INTEGER) =
 
 (*------------------------------------------- debugging type declarations ---*)
 
+PROCEDURE NoteStruct (u: U;  type: TypeUID;  is_record: BOOLEAN;  s: BitSize) =
+  (* Remember a record, fixed array or set for C's rules (CRecordRules):
+     the front end declares the type of a parameter or result before the
+     procedure or the call that uses it. *)
+  BEGIN
+    IF type # 0 AND type # -1 THEN
+      EVAL u.structs.put (type, NEW (StructInfo, is_record := is_record,
+                                     size := s));
+    END;
+  END NoteStruct;
+
 PROCEDURE declare_typename (u: U;  type: TypeUID;  n: Name) =
   BEGIN
     IF u.debug THEN
@@ -434,6 +460,7 @@ PROCEDURE declare_typename (u: U;  type: TypeUID;  n: Name) =
 
 PROCEDURE declare_array (u: U;  type, index, elt: TypeUID;  s: BitSize; <*UNUSED*>element_typename: Name) =
   BEGIN
+    NoteStruct (u, type, FALSE, s);
     IF u.debug THEN
       u.wr.Cmd  ("declare_array");
       u.wr.Tipe (type);
@@ -488,6 +515,7 @@ PROCEDURE declare_packed  (u: U;  type: TypeUID;  s: BitSize;  base: TypeUID; <*
 
 PROCEDURE declare_record (u: U; type: TypeUID;  s: BitSize; n_fields: INTEGER) =
   BEGIN
+    NoteStruct (u, type, TRUE, s);
     IF u.debug THEN
       u.wr.Cmd  ("declare_record");
       u.wr.Tipe (type);
@@ -511,6 +539,7 @@ PROCEDURE declare_field (u: U; n: Name; o: BitOffset; s: BitSize; type: TypeUID;
 
 PROCEDURE declare_set (u: U;  type, domain: TypeUID;  s: BitSize; <*UNUSED*>domain_typename: Name) =
   BEGIN
+    NoteStruct (u, type, FALSE, s);
     IF u.debug THEN
       u.wr.Cmd  ("declare_set");
       u.wr.Tipe (type);
@@ -598,6 +627,7 @@ PROCEDURE declare_object (u: U;  type, super: TypeUID;
                           brand: TEXT;  traced: BOOLEAN;
                           n_fields, n_methods: INTEGER;
                           field_size: BitSize;
+                          field_offset, method_offset : INTEGER;
                           <*UNUSED*>super_typename: Name) =
   BEGIN
     IF u.debug THEN
@@ -609,6 +639,8 @@ PROCEDURE declare_object (u: U;  type, super: TypeUID;
       u.wr.Int  (n_fields);
       u.wr.Int  (n_methods);
       u.wr.BInt (field_size);
+      u.wr.Int  (field_offset);
+      u.wr.Int  (method_offset);
       u.wr.NL   ();
     END
   END declare_object;
@@ -892,6 +924,21 @@ PROCEDURE declare_param (u: U;  n: Name;  s: ByteSize;  a: Alignment;
 
     v.parent := u.param_proc;
 
+    IF u.param_proc.c_records THEN
+      (* An imported C function: count the bytes its caller pushes, for
+         __stdcall's "@n".  The record result's hidden pointer, which the
+         front end declares first (results_on_left), is not pushed when the
+         result comes back in registers; a fixed array or a set goes by
+         address (pop_param, pop_struct). *)
+      <* ASSERT u.param_proc.import *>
+      IF u.param_proc.c_result # 0 AND u.n_params = u.param_proc.n_params THEN
+        <* ASSERT type = Type.Addr *>
+        s := 0;
+      ELSIF type = Type.Struct AND ByAddressInC (u, m3t) THEN
+        s := 4;
+      END;
+    END;
+
     INC(u.param_proc.paramsize, s);
 
     <* ASSERT u.n_params > 0 *>
@@ -1024,6 +1071,10 @@ PROCEDURE create_temp_var (u: U; type: Type; s: ByteSize; a: Alignment;
 
     u.current_proc.framesize := Word.And(u.current_proc.framesize + a - 1,
                                          Alignmask[a]);
+    IF a > 4 THEN
+      (* The frame offset is a multiple of a, but EBP is only 4-aligned. *)
+      u.current_proc.realign := TRUE;
+    END;
 
     INC(u.current_proc.framesize, s);
 
@@ -1283,11 +1334,16 @@ END IsAlloca;
 
 PROCEDURE import_procedure (u: U;  n: Name;  n_params: INTEGER;
                             ret_type: Type;  cc: CallingConvention;
-                            <*UNUSED*>return_typeid: TypeUID := 0;
-                            <*UNUSED*>return_typename := M3ID.NoID): Proc =
+                            return_typeid: TypeUID := 0;
+                            <*UNUSED*>return_typename := M3ID.NoID;
+                            external := FALSE): Proc =
   VAR p := NewProc (u, n, n_params, ret_type, cc);
   BEGIN
     p.import := TRUE;
+    p.c_records := CRecordRules (external, cc);
+    IF p.c_records AND ret_type = Type.Struct THEN
+      p.c_result := CRegisterResult (u, return_typeid);
+    END;
 
     u.n_params := n_params;
 
@@ -1422,6 +1478,152 @@ PROCEDURE begin_procedure (u: U;  p: Proc) =
     begin_block(u);
   END begin_procedure;
 
+CONST PageBytes = 4096;
+
+PROCEDURE ProbeFrame (u: U) =
+  (* A frame of a page or more must be committed a page at a time: Windows
+     grows a thread's stack by touching its guard page, and the prologue's
+     single "sub esp, frame" skips past it, so the first push faults
+     (m3tests p348).  As MSVC's __chkstk does, the prologue's
+     6-byte "sub esp, imm32" becomes "jmp stub; nop", and the stub, after
+     the procedure's code, touches each page on the way down:
+         mov eax, frame
+       L: cmp eax, 4096
+         jb D
+         sub esp, 4096
+         or dword ptr [esp], 0
+         sub eax, 4096
+         jmp L
+       D: sub esp, eax
+         jmp back           ; to the byte after the prologue's imm32
+     EAX is free here: the static link arrives in ECX. *)
+  VAR stub := u.obj.cursor(Seg.Text);
+  BEGIN
+    AllocateProbed(u);
+    JumpToStub(u, stub);
+  END ProbeFrame;
+
+PROCEDURE AllocateProbed (u: U) =
+  (* ProbeFrame's stub, but for its "jmp back": "sub esp, frame" a page at
+     a time.  It uses EAX. *)
+  BEGIN
+    u.obj.append(Seg.Text, 16_B8, 1);                  (* mov eax, imm32 *)
+    u.obj.append(Seg.Text, u.current_proc.framesize, 4);
+    u.obj.append(Seg.Text, 16_3D, 1);                  (* L: cmp eax, 4096 *)
+    u.obj.append(Seg.Text, PageBytes, 4);
+    u.obj.append(Seg.Text, 16_72, 1);                  (* jb D *)
+    u.obj.append(Seg.Text, 17, 1);
+    u.obj.append(Seg.Text, 16_81, 1);                  (* sub esp, 4096 *)
+    u.obj.append(Seg.Text, 16_EC, 1);
+    u.obj.append(Seg.Text, PageBytes, 4);
+    u.obj.append(Seg.Text, 16_83, 1);                  (* or [esp], 0 *)
+    u.obj.append(Seg.Text, 16_0C, 1);
+    u.obj.append(Seg.Text, 16_24, 1);
+    u.obj.append(Seg.Text, 0, 1);
+    u.obj.append(Seg.Text, 16_2D, 1);                  (* sub eax, 4096 *)
+    u.obj.append(Seg.Text, PageBytes, 4);
+    u.obj.append(Seg.Text, 16_EB, 1);                  (* jmp L *)
+    u.obj.append(Seg.Text, 16_E8, 1);                  (*   -24 *)
+    u.obj.append(Seg.Text, 16_2B, 1);                  (* D: sub esp, eax *)
+    u.obj.append(Seg.Text, 16_E0, 1);
+  END AllocateProbed;
+
+PROCEDURE JumpToStub (u: U;  stub: INTEGER) =
+  (* End the stub at "stub" with "jmp back", to the byte after the
+     prologue's "sub esp, imm32", and make that "jmp stub; nop". *)
+  CONST JMP = 16_E9;  NOP = 16_90;
+  VAR sub := u.procframe_ptr - 2;     (* the "81 EC imm32" *)
+      back := u.procframe_ptr + 4;
+  BEGIN
+    u.obj.append(Seg.Text, JMP, 1);                    (* jmp back *)
+    u.obj.append(Seg.Text, back - (u.obj.cursor(Seg.Text) + 4), 4);
+
+    u.obj.patch(Seg.Text, sub, JMP, 1);                (* jmp stub *)
+    u.obj.patch(Seg.Text, sub + 1, stub - (sub + 5), 4);
+    u.obj.patch(Seg.Text, sub + 5, NOP, 1);
+  END JumpToStub;
+
+PROCEDURE RealignFrame (u: U) =
+  (* The procedure has a local or temporary aligned to 8 (a LONGREAL, a
+     LONGINT or a record holding one, on I386_NT), at an EBP offset that
+     is a multiple of 8, but Win32 only keeps ESP 4-aligned, so EBP must be
+     made 8-aligned.  Every variable is addressed from EBP: the locals
+     below it, the parameters above it, and a nested procedure's up-level
+     references from its static link, which is EBP.  So the stub copies the
+     return address and the parameters down to an 8-aligned frame, and
+     builds the usual frame on the copy:
+
+         mov eax, ebp            ; the frame entered with: [eax] = caller's
+                                 ;   EBP, [eax+4] = return address, then
+                                 ;   the parameters
+         and esp, -8
+         sub esp, 4              ; if the parameters' size is not a
+                                 ;   multiple of 8
+         push [ebp+paramsize-4]  ; ... down to
+         push [ebp+8]            ; the parameters
+         push [ebp+4]            ; the return address
+         push [ebp]              ; the caller's EBP
+         mov ebp, esp            ; EBP = 0 mod 8
+         sub esp, frame          ; or AllocateProbed, with "mov edx, eax"
+                                 ;   around it
+         mov [ebp+entry_frame], eax
+         jmp back
+
+     The new frame looks just like the one it replaces, with [EBP] the
+     caller's EBP and [EBP+4] the return address, so a walk of the EBP
+     chain still works.  The procedure uses the copies of its parameters,
+     and nothing else knows where its parameters are: the caller pops or
+     ignores them, and a callee-cleans "ret n" pops the originals.  The
+     epilogue restores ESP to the frame entered with in place of "leave"
+     (procedure_epilogue).  EAX and EDX are free here: the static link
+     arrives in ECX.  A procedure whose variables are all 4-aligned is
+     unchanged. *)
+  VAR stub := u.obj.cursor(Seg.Text);
+      paramsize := u.current_proc.paramsize;
+      frame := u.current_proc.framesize;
+      slot := u.current_proc.entry_frame;
+  BEGIN
+    <* ASSERT paramsize MOD 4 = 0 AND paramsize >= 8 *>
+    <* ASSERT slot < 0 AND -slot <= frame *>
+    u.obj.append(Seg.Text, 16_89, 1);                  (* mov eax, ebp *)
+    u.obj.append(Seg.Text, 16_E8, 1);
+    u.obj.append(Seg.Text, 16_83, 1);                  (* and esp, -8 *)
+    u.obj.append(Seg.Text, 16_E4, 1);
+    u.obj.append(Seg.Text, 16_F8, 1);
+    IF paramsize MOD 8 # 0 THEN
+      u.obj.append(Seg.Text, 16_83, 1);                (* sub esp, 4 *)
+      u.obj.append(Seg.Text, 16_EC, 1);
+      u.obj.append(Seg.Text, 4, 1);
+    END;
+    FOR offset := paramsize - 4 TO 0 BY -4 DO          (* push [ebp+offset] *)
+      u.obj.append(Seg.Text, 16_FF, 1);
+      IF offset <= 127 THEN
+        u.obj.append(Seg.Text, 16_75, 1);
+        u.obj.append(Seg.Text, offset, 1);
+      ELSE
+        u.obj.append(Seg.Text, 16_B5, 1);
+        u.obj.append(Seg.Text, offset, 4);
+      END;
+    END;
+    u.obj.append(Seg.Text, 16_89, 1);                  (* mov ebp, esp *)
+    u.obj.append(Seg.Text, 16_E5, 1);
+    IF frame >= PageBytes THEN
+      u.obj.append(Seg.Text, 16_89, 1);                (* mov edx, eax *)
+      u.obj.append(Seg.Text, 16_C2, 1);
+      AllocateProbed(u);
+      u.obj.append(Seg.Text, 16_89, 1);                (* mov [ebp+slot], edx *)
+      u.obj.append(Seg.Text, 16_95, 1);
+    ELSE
+      u.obj.append(Seg.Text, 16_81, 1);                (* sub esp, frame *)
+      u.obj.append(Seg.Text, 16_EC, 1);
+      u.obj.append(Seg.Text, frame, 4);
+      u.obj.append(Seg.Text, 16_89, 1);                (* mov [ebp+slot], eax *)
+      u.obj.append(Seg.Text, 16_85, 1);
+    END;
+    u.obj.append(Seg.Text, slot, 4);
+    JumpToStub(u, stub);
+  END RealignFrame;
+
 PROCEDURE end_procedure (u: U;  p: Proc) =
   VAR realproc := NARROW(p, x86Proc);
   BEGIN
@@ -1431,15 +1633,28 @@ PROCEDURE end_procedure (u: U;  p: Proc) =
       u.wr.NL    ();
     END;
 
-    procedure_epilogue(u);
-
     <* ASSERT u.in_proc *>
     <* ASSERT u.current_proc = p *>
+
+    IF u.current_proc.realign THEN
+      (* a slot for the frame pointer the procedure was entered with *)
+      u.current_proc.framesize := Word.And(u.current_proc.framesize + 3,
+                                           16_FFFFFFFC) + 4;
+      u.current_proc.entry_frame := -u.current_proc.framesize;
+    END;
+
+    procedure_epilogue(u);
 
     u.current_proc.framesize := Word.And(u.current_proc.framesize + 3,
                                          16_FFFFFFFC);
 
-    u.obj.patch(Seg.Text, u.procframe_ptr, u.current_proc.framesize, 4);
+    IF u.current_proc.realign THEN
+      RealignFrame(u);
+    ELSIF u.current_proc.framesize >= PageBytes THEN
+      ProbeFrame(u);
+    ELSE
+      u.obj.patch(Seg.Text, u.procframe_ptr, u.current_proc.framesize, 4);
+    END;
 
     u.in_proc := FALSE;
 
@@ -1591,8 +1806,39 @@ PROCEDURE if_compare (u: U;  type: ZType;  op: CompareOp;  label: Label;
     ELSE
     END;
 
-    u.cg.brOp(cond, label);
+    IF Target.FloatType [type]
+      THEN FloatBranch (u, cond, label);
+      ELSE u.cg.brOp(cond, label);
+    END;
   END if_compare;
+
+PROCEDURE FloatBranch (u: U;  cond: Cond;  label: Label) =
+  (* Branch to label if cond holds of the flags an x87 compare has left
+     (FCOM, FNSTSW AX, SAHF: CF, PF and ZF are C0, C2 and C3).
+
+     When an operand is a NaN the compare is unordered and sets all three
+     flags, which reads as "below" and as "equal".  But a NaN is not less
+     than, equal to or greater than anything: every comparison with one
+     is FALSE, except #, which is NOT = and so TRUE.  So the conditions
+     that the unordered flags satisfy (E, B, BE) do not branch when PF is
+     set, and NE branches when it is.  A and AE need CF clear, and are
+     right as they are.  Before this, nan = nan and nan < x were TRUE and
+     nan # nan was FALSE, where the test for a NaN is x # x. *)
+  VAR skip: Label;
+  BEGIN
+    CASE cond OF
+    | Cond.E, Cond.B, Cond.BE =>
+        skip := u.cg.reserve_labels (1, TRUE);
+        u.cg.brOp (Cond.P, skip);
+        u.cg.brOp (cond, label);
+        u.cg.set_label (skip);
+    | Cond.NE =>
+        u.cg.brOp (Cond.P, label);
+        u.cg.brOp (cond, label);
+    ELSE
+        u.cg.brOp (cond, label);
+    END;
+  END FloatBranch;
 
 PROCEDURE case_jump (u: U;  type: IType;  READONLY labels: ARRAY OF Label) =
   (* "GOTO labels[s0.type] ; pop" with no range checking on s0.type *)
@@ -1682,7 +1928,16 @@ PROCEDURE procedure_epilogue (u: U) =
       u.obj.patch(Seg.Text, u.procframe_ptr + 4, NOP, 1);
     END;
 
-    u.cg.noargOp(Op.oLEAVE);
+    IF u.current_proc.realign THEN
+      (* Back to the frame the procedure was entered with (RealignFrame):
+         mov esp, [ebp+entry_frame]; pop ebp. *)
+      u.obj.append(Seg.Text, 16_8B, 1);
+      u.obj.append(Seg.Text, 16_A5, 1);
+      u.obj.append(Seg.Text, u.current_proc.entry_frame, 4);
+      u.cg.popOp(u.cg.reg[EBP]);
+    ELSE
+      u.cg.noargOp(Op.oLEAVE);
+    END;
     IF u.current_proc.stdcall THEN
       u.cg.cleanretOp(u.current_proc.paramsize - 8);
     ELSE
@@ -1726,8 +1981,27 @@ PROCEDURE store (u: U;  v: Var;  o: ByteOffset;  type_multiple_of_32: ZType;  ty
 
     <* ASSERT CG_Bytes[type_multiple_of_32] >= CG_Bytes[type] *>
 
+    NarrowForStore(u, type_multiple_of_32, type);
     u.vstack.pop(MVar {var := v, mvar_offset := o, mvar_type := type});
   END store;
+
+PROCEDURE NarrowForStore (u: U;  stack_type: ZType;  mem_type: MType) =
+  (* A 64-bit integer stored into 4 bytes or fewer -- a LONGINT subrange
+     that fits in 16 bits, say -- keeps only its low word: narrow s0 to 32
+     bits, freeing the high word's register, with doloophole, as the M3CG
+     loophole operation does for VAL (l, INTEGER).  (Not the language's
+     LOOPHOLE, which requires equal sizes.)  The range check, if any, has
+     been done.  pop and the indirect stores handle only operands as wide
+     as their memory. *)
+  BEGIN
+    IF TypeIs64(stack_type) AND NOT Target.FloatType[stack_type]
+      AND CG_Bytes[mem_type] <= 4 THEN
+      IF TypeIsSigned(stack_type)
+        THEN u.vstack.doloophole(stack_type, Type.Int32);
+        ELSE u.vstack.doloophole(stack_type, Type.Word32);
+      END;
+    END;
+  END NarrowForStore;
 
 PROCEDURE load_address (u: U;  v: Var;  o: ByteOffset) =
 (* push; s0.A := ADR(v) + o *)
@@ -1816,6 +2090,7 @@ PROCEDURE store_indirect (u: U;  o: ByteOffset;  type_multiple_of_32: ZType;  ty
 
     <* ASSERT CG_Bytes[type_multiple_of_32] >= CG_Bytes[type] *>
 
+    NarrowForStore(u, type_multiple_of_32, type);
     u.vstack.unlock();
     WITH (* stack0 = u.vstack.pos(0, "store_indirect"), *)
          stack1 = u.vstack.pos(1, "store_indirect") DO
@@ -1860,7 +2135,7 @@ PROCEDURE load_integer  (u: U;  type: IType;  READONLY j: Target.Int) =
 
 PROCEDURE load_float    (u: U;  type: RType;  READONLY f: Target.Float) =
   (* push ; s0.type := f *)
-  VAR flarr: FloatBytes;
+  VAR flarr := FloatBytes {0, ..};  (* a REAL sets only 4 bytes *)
       size: INTEGER;
   BEGIN
     IF u.debug THEN
@@ -2235,7 +2510,14 @@ PROCEDURE div (u: U;  type: IType;  a, b: Sign) =
               | Type.Word64 => builtin := Builtin.udiv64;
               ELSE <* ASSERT FALSE *>
       END;
-      u.vstack.swap();
+      IF type = Type.Int64 THEN
+        (* m3_div64 (divisor, dividend) takes its operands the other way
+           round from _aulldiv (dividend, divisor).  Swapped for both, the
+           unsigned ones computed divisor DIV dividend: Long.Divide
+           (16_FFL, 16L) was 0 and Long.Mod 16, and Fmt.LongUnsigned
+           printed nothing right. *)
+        u.vstack.swap();
+      END;
       start_int_proc (u, builtin);
       pop_param(u, Type.Word64);
       pop_param(u, Type.Word64);
@@ -2268,7 +2550,14 @@ PROCEDURE mod (u: U;  type: IType;  a, b: Sign) =
               | Type.Word64 => builtin := Builtin.umod64;
               ELSE <* ASSERT FALSE *>
       END;
-      u.vstack.swap();
+      IF type = Type.Int64 THEN
+        (* m3_mod64 (divisor, dividend) takes its operands the other way
+           round from _aullrem (dividend, divisor).  Swapped for both, the
+           unsigned ones computed divisor DIV dividend: Long.Divide
+           (16_FFL, 16L) was 0 and Long.Mod 16, and Fmt.LongUnsigned
+           printed nothing right. *)
+        u.vstack.swap();
+      END;
       start_int_proc (u, builtin);
       pop_param(u, Type.Word64);
       pop_param(u, Type.Word64);
@@ -3011,7 +3300,14 @@ PROCEDURE inline_copy (u: U; n, size: INTEGER; forward: BOOLEAN) =
       start := n - 1; end := 0; step := -1;
     END;
 
-    movereg := u.vstack.freereg(operandPart := 0);
+    IF size = 1 THEN
+      (* a byte move needs a register with a byte form (EAX..EDX): with ESI
+         or EDI the encoding names DH or BH, and the wrong byte is stored
+         (m3tests p349) *)
+      movereg := u.vstack.freereg(RegistersForByteOperations, operandPart := 0);
+    ELSE
+      movereg := u.vstack.freereg(operandPart := 0);
+    END;
 
     WITH stop0 = u.vstack.op(u.vstack.pos(0, "inline_copy")),
          stop1 = u.vstack.op(u.vstack.pos(1, "inline_copy")) DO
@@ -3242,12 +3538,15 @@ PROCEDURE zero (u: U;  n: INTEGER;  type: MType) =
       u.vstack.newdest(u.cg.reg[EDI]);
 
     ELSE
-      WITH stack0 = u.vstack.pos(0, "zero"),
-           stop0 = u.vstack.op(stack0) DO
+      WITH stack0 = u.vstack.pos(0, "zero") DO
         u.vstack.find(stack0, Force.anyreg, AllRegisters, TRUE);
-        FOR i := 0 TO n - 1 DO
-          u.cg.store_ind(Operand { loc := OLoc.imm, imm := TZero, optype := type },
-                         stop0, i * size, faketype[size]);
+        (* op returns a copy: take it after find has put the address in a
+           register, or store_ind sees where it was before *)
+        WITH stop0 = u.vstack.op(stack0) DO
+          FOR i := 0 TO n - 1 DO
+            u.cg.store_ind(Operand { loc := OLoc.imm, imm := TZero, optype := type },
+                           stop0, i * size, faketype[size]);
+          END
         END
       END
     END;
@@ -3746,6 +4045,61 @@ PROCEDURE index_address (u: U;  type: IType;  size: INTEGER) =
 
 (*------------------------------------------------------- procedure calls ---*)
 
+(* C's rules for records.  A call of a C function passes and returns
+   records as C does on i386 Windows, MSVC's rules, which the gcc of MinGW
+   follows:
+
+   - A record passed by VALUE is copied onto the stack, in 4-byte slots.
+     So is one passed to a Modula-3 procedure (pop_struct), and since the
+     size of a record is a multiple of its alignment, an 8-aligned record
+     needs no padding either.
+   - A fixed array or a set passed by VALUE goes by address: C takes an
+     array as a pointer to its first element, and has no sets (#1657).
+   - A record result of 1, 2, 4 or 8 bytes, whatever its fields, comes back
+     in AL, AX, EAX or EDX:EAX.  Any other record result goes through a
+     hidden pointer, passed first, as for a Modula-3 procedure; under
+     __cdecl the caller pops it with the rest, as Modula-3 does.
+
+   The front end passes the record result's hidden pointer whatever the
+   size; for a result in registers it is not passed but kept (pop_param),
+   and call_direct stores EAX (and EDX) through it after the call. *)
+
+PROCEDURE CRecordRules (external: BOOLEAN;
+                        <*UNUSED*> cc: CallingConvention): BOOLEAN =
+  (* Does a call of a procedure follow C's rules for records, rather than
+     Modula-3's?  For now, as in the C back end (#1551): a direct call of
+     an <*EXTERNAL*> procedure.  An indirect call follows Modula-3's rules;
+     the procedure type's calling convention, cc, is to decide that. *)
+  BEGIN
+    RETURN external;
+  END CRecordRules;
+
+PROCEDURE CRegisterResult (u: U;  typeid: TypeUID): INTEGER =
+  (* C's rules: the bytes of a record result of type typeid that comes back
+     in registers, else 0. *)
+  VAR ref: REFANY;
+  BEGIN
+    IF u.structs.get (typeid, ref) THEN
+      WITH info = NARROW (ref, StructInfo) DO
+        IF info.is_record AND info.size MOD 8 = 0 THEN
+          CASE info.size DIV 8 OF
+          | 1, 2, 4, 8 => RETURN info.size DIV 8;
+          ELSE
+          END;
+        END;
+      END;
+    END;
+    RETURN 0;
+  END CRegisterResult;
+
+PROCEDURE ByAddressInC (u: U;  typeid: TypeUID): BOOLEAN =
+  (* C's rules: is a VALUE parameter of type typeid, a fixed array or a
+     set, passed by address? *)
+  VAR ref: REFANY;
+  BEGIN
+    RETURN u.structs.get (typeid, ref) AND NOT NARROW (ref, StructInfo).is_record;
+  END ByAddressInC;
+
 PROCEDURE PushCall(u: U) =
 BEGIN
   u.call := NEW(REF Call_t, next := u.call);
@@ -3796,6 +4150,8 @@ PROCEDURE start_call_direct (u: U;  p: Proc;  lev: INTEGER;  type: Type) =
     END;
 
     PushCall(u);
+    u.call.proc := proc;
+    u.call.c_records := proc.c_records;
     <* ASSERT u.calling_alloca = FALSE *>
     u.calling_alloca := proc.is_alloca;
   END start_call_direct;
@@ -3811,6 +4167,7 @@ PROCEDURE start_call_indirect (u: U;  type: Type;  cc: CallingConvention) =
     END;
 
     PushCall(u);
+    u.call.c_records := CRecordRules (FALSE, cc);
     <* ASSERT u.calling_alloca = FALSE *>
     u.calling_alloca := FALSE;
   END start_call_indirect;
@@ -3824,9 +4181,22 @@ PROCEDURE pop_param (u: U;  type: MType) =
       u.wr.NL    ();
     END;*)
 
-    load_stack_param(u, type, 0);
-    u.vstack.discard(1);
-
+    WITH call = u.call DO
+      IF call.proc # NIL AND call.proc.c_result # 0
+        AND call.n_params = call.proc.n_params - 1 THEN
+        (* The hidden pointer to a record result that the C function
+           returns in registers, popped last (results_on_left, and the
+           arguments right to left): keep it for call_direct. *)
+        <* ASSERT type = Type.Addr *>
+        call.result_ptr := declare_temp(u, 4, 4, Type.Addr, FALSE);
+        u.vstack.pop(MVar {var := call.result_ptr,
+                           mvar_offset := 0, mvar_type := Type.Addr} );
+      ELSE
+        load_stack_param(u, type, 0);
+        u.vstack.discard(1);
+      END;
+      INC(call.n_params);
+    END;
   END pop_param;
 
 PROCEDURE load_stack_param (u: U; type: MType; depth: INTEGER) =
@@ -3902,6 +4272,12 @@ PROCEDURE pop_struct (u: U;  type: TypeUID;  s: ByteSize;  a: Alignment) =
 
     <* ASSERT u.call # NIL *>
 
+    IF u.call.c_records AND ByAddressInC(u, type) THEN
+      (* C's rules: a fixed array or a set, by address *)
+      pop_param(u, Type.Addr);
+      RETURN;
+    END;
+
     (* round struct size up to multiple of 4 or 8 *)
 
     <* ASSERT a <= 4 OR a = 8 *>
@@ -3954,6 +4330,7 @@ PROCEDURE pop_struct (u: U;  type: TypeUID;  s: ByteSize;  a: Alignment) =
     u.vstack.discard(1);
 
     INC(u.call.param_size, s);
+    INC(u.call.n_params);
   END pop_struct;
 
 PROCEDURE pop_static_link (u: U) =
@@ -4109,7 +4486,10 @@ PROCEDURE call_direct (u: U; p: Proc;  type: Type) =
         u.cg.immOp(Op.oADD, u.cg.reg[ESP], call_param_size);
     END;
 
-    IF type = Type.Struct THEN
+    IF u.call.result_ptr # NIL THEN
+      StoreCResult(u);
+      type := Type.Void;  (* pushed *)
+    ELSIF type = Type.Struct THEN
       type := Type.Addr;
     END;
 
@@ -4136,6 +4516,32 @@ PROCEDURE call_direct (u: U; p: Proc;  type: Type) =
     PopCall(u);
     u.calling_alloca := FALSE;
   END call_direct;
+
+PROCEDURE StoreCResult (u: U) =
+  (* After a call of a C function that returns its record result in
+     registers (CRecordRules): store AL, AX, EAX or EDX:EAX through the
+     hidden pointer the front end passed, which pop_param kept, and push
+     that pointer as the call's result, as for a Modula-3 procedure. *)
+  VAR ptr := MVar {var := u.call.result_ptr, mvar_offset := 0,
+                   mvar_type := Type.Addr};
+  BEGIN
+    u.vstack.push(ptr);
+    CASE u.call.proc.c_result OF
+    | 8 => u.vstack.pushnew(Type.Word64, Force.regset, RegSet { EAX, EDX });
+           store_indirect(u, 0, Type.Word64, Type.Word64);
+    | 4 => u.vstack.pushnew(Type.Word32, Force.regset, RegSet { EAX });
+           store_indirect(u, 0, Type.Word32, Type.Word32);
+    | 2 => u.vstack.pushnew(Type.Word32, Force.regset, RegSet { EAX });
+           store_indirect(u, 0, Type.Word32, Type.Word16);
+    | 1 => u.vstack.pushnew(Type.Word32, Force.regset, RegSet { EAX });
+           store_indirect(u, 0, Type.Word32, Type.Word8);
+    ELSE <* ASSERT FALSE *>
+    END;
+    u.vstack.push(ptr);
+    u.vstack.find(u.vstack.pos(0, "StoreCResult"), Force.anyreg);
+    free_temp(u, u.call.result_ptr);
+    u.call.result_ptr := NIL;
+  END StoreCResult;
 
 PROCEDURE call_indirect (u: U; type: Type;  cc: CallingConvention) =
   (* call the procedure whose address is in s0.A and pop s0.  The
@@ -4312,6 +4718,8 @@ PROCEDURE fltregcmp (u: U): BOOLEAN =
 
 PROCEDURE condset (u: U; cond: Cond; type: ZType) =
   VAR reversed := FALSE;
+      unordered: Cond;
+      done: Label;
   BEGIN
 
     (* This function used to deal with any integer type
@@ -4331,6 +4739,22 @@ PROCEDURE condset (u: U; cond: Cond; type: ZType) =
     WITH stop0 = u.vstack.op(u.vstack.pos(0, "condset")) DO
       stop0.mvar.var.stack_temp := FALSE;
       u.cg.setccOp(stop0, cond);
+      (* An unordered compare (an operand is a NaN; see FloatBranch) sets
+         CF, PF and ZF, which E, B and BE take for TRUE and NE for FALSE.
+         Where PF is set, set the byte again by a condition that those
+         flags give the right answer to: A is FALSE of them, BE TRUE.
+         (SETcc and Jcc leave the flags as they are.) *)
+      CASE cond OF
+      | Cond.E, Cond.B, Cond.BE => unordered := Cond.A;
+      | Cond.NE                 => unordered := Cond.BE;
+      ELSE                         unordered := cond;
+      END;
+      IF unordered # cond THEN
+        done := u.cg.reserve_labels (1, TRUE);
+        u.cg.brOp (Cond.NP, done);
+        u.cg.setccOp (stop0, unordered);
+        u.cg.set_label (done);
+      END;
     END
   END condset;
 
@@ -4370,10 +4794,100 @@ PROCEDURE Cmt (u: U;  text: TEXT;  VAR width: INTEGER) =
 
 (*--------------------------------------------------------------- atomics ---*)
 
-PROCEDURE store_ordered (x: U; type_multiple_of_32: ZType; type: MType; <*UNUSED*>order: MemoryOrder) =
+(* On x86 an aligned load or store of up to 4 bytes is atomic, a load has
+   acquire and a store release semantics, and a LOCKed read-modify-write
+   (and XCHG with memory, locked without the prefix) is a full barrier.  So,
+   as C compilers do: a load of any order is a MOV; a store is a MOV, but a
+   Sequential one an XCHG; the read-modify-writes are LOCKed instructions,
+   whatever their order; and only a Sequential fence is an instruction.
+   8-byte operations use LOCK CMPXCHG8B, the 8-byte operand of the
+   instruction in ECX:EBX and the value in memory compared with EDX:EAX.
+
+   An operand in a byte operation is in a register with a byte form. *)
+
+PROCEDURE OperandRegisters (type: MType; except := RegSet{}): RegSet =
+  BEGIN
+    IF CG_Bytes[type] = 1 THEN
+      RETURN RegistersForByteOperations - except;
+    ELSE
+      RETURN AllRegisters - except;
+    END;
+  END OperandRegisters;
+
+PROCEDURE ZeroExtend (x: U; type: MType) =
+(* s0 is the result of a byte or 16-bit operation, in a register whose
+   upper bits that operation did not set: clear them. *)
+  VAR mask: TIntN.T;
+  BEGIN
+    IF CG_Bytes[type] < 4 THEN
+      IF NOT TIntN.FromHostInteger(Word.Minus(Word.LeftShift(1, CG_Bytes[type] * 8), 1),
+                                   Target.Integer.bytes, mask) THEN
+        Err(x, "ZeroExtend: mask");
+      END;
+      x.vstack.doimm(Op.oAND, mask, TRUE);
+    END;
+  END ZeroExtend;
+
+PROCEDURE Exchange64 (x: U; type: MType) =
+(* s1 is the address of the variable, s0 the new value; replace them by the
+   old value:
+       MOV EAX, [var]; MOV EDX, [var+4]
+   retry:
+       LOCK CMPXCHG8B [var]      ; ECX:EBX is the new value
+       JNE retry                 ; EDX:EAX is now what [var] held *)
+  VAR retry: Label;
+  BEGIN
+    <* ASSERT TypeIs64(type) *>
+    x.vstack.unlock();
+    WITH newValue       = x.vstack.pos(0, "exchange64"),
+         atomicVariable = x.vstack.pos(1, "exchange64") DO
+      x.vstack.pushnew(type, Force.regset, RegSet{EAX, EDX});
+      x.vstack.lock(EAX);
+      x.vstack.lock(EDX);
+      WITH oldValue = x.vstack.pos(0, "exchange64") DO
+        x.vstack.find(newValue, Force.regset, RegSet{ECX, EBX});
+        x.proc_reguse[EBX] := TRUE;
+        x.vstack.find(atomicVariable, Force.anyreg);
+        x.cg.load_ind(EAX, x.vstack.op(atomicVariable), 0, Type.Word32);
+        x.cg.load_ind(EDX, x.vstack.op(atomicVariable), 4, Type.Word32);
+        retry := x.next_label();
+        x.cg.set_label(retry);
+        x.cg.lock_compare_exchange(x.vstack.op(atomicVariable), x.vstack.op(newValue), type);
+        x.cg.brOp(Cond.NE, retry);
+        x.vstack.newdest(x.vstack.op(oldValue));
+      END;
+      (* var, new, old => old *)
+      x.vstack.swap();
+      x.vstack.discard(1);
+      x.vstack.swap();
+      x.vstack.discard(1);
+    END;
+  END Exchange64;
+
+PROCEDURE Exchange32 (x: U; type: MType; type_multiple_of_32: ZType) =
+(* s1 is the address of the variable, s0 the new value; replace them by the
+   old value: XCHG [var], reg *)
+  VAR reg: Regno;
+  BEGIN
+    <* ASSERT NOT TypeIs64(type) *>
+    x.vstack.unlock();
+    WITH newValue       = x.vstack.pos(0, "exchange"),
+         atomicVariable = x.vstack.pos(1, "exchange") DO
+      x.vstack.find(newValue, Force.regset, OperandRegisters(type));
+      x.vstack.find(atomicVariable, Force.anyreg);
+      reg := x.vstack.op(newValue).reg[0];
+      x.cg.lock_exchange(x.vstack.op(atomicVariable), x.vstack.op(newValue), type);
+      x.vstack.newdest(x.vstack.op(newValue));
+      x.vstack.discard(2);
+    END;
+    x.vstack.unlock();
+    x.vstack.pushnew(type_multiple_of_32, Force.regset, RegSet{reg});
+    ZeroExtend(x, type);
+  END Exchange32;
+
+PROCEDURE store_ordered (x: U; type_multiple_of_32: ZType; type: MType; order: MemoryOrder) =
 (* Mem [s1.A].u := s0.type;
    pop (2) *)
-  VAR retry: Label;
   BEGIN
     IF x.debug THEN
       x.wr.Cmd   ("store_ordered");
@@ -4385,45 +4899,18 @@ PROCEDURE store_ordered (x: U; type_multiple_of_32: ZType; type: MType; <*UNUSED
     <* ASSERT CG_Bytes[type_multiple_of_32] >= CG_Bytes[type] *>
 
     IF TypeIs64(type) THEN
-      (* see: http://niallryan.com/node/137
-       * see fetch_and_op
-       *)
-
+      (* Two MOVs would not be atomic. *)
+      Exchange64(x, type);
+      x.vstack.discard(1);
+    ELSIF order = MemoryOrder.Sequential THEN
+      NarrowForStore(x, type_multiple_of_32, type);
+      Exchange32(x, type, Target.Word32.cg_type);
+      x.vstack.discard(1);
+    ELSE
+      NarrowForStore(x, type_multiple_of_32, type);
       x.vstack.unlock();
-      x.vstack.pushnew(type, Force.regset, RegSet{EDX, EAX});
- 
-      WITH oldValue       = x.vstack.pos(0, "fetch_and_op"),
-           newValue       = x.vstack.pos(1, "fetch_and_op"),
-           atomicVariable = x.vstack.pos(2, "fetch_and_op") DO
- 
-        x.vstack.find(newValue, Force.regset, RegSet{ECX, EBX});
-        x.proc_reguse[EBX] := TRUE;
-
-        (* x.vstack.find(atomicVariable, Force.any); bug *)
-        x.vstack.find(atomicVariable, Force.anyreg);
-        x.cg.load_ind(EAX, x.vstack.op(atomicVariable), 0, type);
-        x.cg.load_ind(EDX, x.vstack.op(atomicVariable), 4, type);
-        retry := x.next_label();
-        x.cg.set_label(retry);
-        x.cg.lock_compare_exchange(x.vstack.op(atomicVariable), x.vstack.op(newValue), type);
-        x.cg.brOp(Cond.NE, retry);
-        x.vstack.newdest(x.vstack.op(atomicVariable)); (* Is this needed? *)
-        x.vstack.newdest(x.vstack.op(newValue));       (* Is this needed? *)
-        x.vstack.newdest(x.vstack.op(oldValue));       (* Is this needed? *)
-        x.vstack.discard(3);
-      END;
-      RETURN;
-    END;
-
-    x.fence(MemoryOrder.Sequential);
-    x.vstack.unlock();
-    WITH stack0 = x.vstack.pos(0, "store_ordered"),
-         stack1 = x.vstack.pos(1, "store_ordered") DO
-      x.vstack.find(stack0, Force.any);
-      x.vstack.find(stack1, Force.mem);
       x.vstack.dostoreind(0, type);
     END;
-    x.fence(MemoryOrder.Sequential);
   END store_ordered;
 
 PROCEDURE load_ordered (x: U; type: MType; type_multiple_of_32: ZType; <*UNUSED*>order: MemoryOrder) =
@@ -4440,7 +4927,9 @@ PROCEDURE load_ordered (x: U; type: MType; type_multiple_of_32: ZType; <*UNUSED*
 
     IF TypeIs64(type) THEN
 
-      (* see: http://niallryan.com/node/137 *)
+      (* Two MOVs would not be atomic: LOCK CMPXCHG8B with 0 in both
+         EDX:EAX and ECX:EBX leaves memory as it was and EDX:EAX holding it.
+         see: http://niallryan.com/node/137 *)
 
       x.vstack.pushimmT(TZero, Type.Word64);
       x.vstack.pushimmT(TZero, Type.Word64);
@@ -4451,9 +4940,7 @@ PROCEDURE load_ordered (x: U; type: MType; type_multiple_of_32: ZType; <*UNUSED*
     END;
 
     x.vstack.unlock();
-    x.fence(MemoryOrder.Sequential);
     x.load_indirect(0, type, type_multiple_of_32);
-    x.fence(MemoryOrder.Sequential);
   END load_ordered;
 
 PROCEDURE exchange (u: U; type: MType; type_multiple_of_32: ZType; <*UNUSED*>order: MemoryOrder) =
@@ -4461,7 +4948,6 @@ PROCEDURE exchange (u: U; type: MType; type_multiple_of_32: ZType; <*UNUSED*>ord
    Mem [s1.A + o].type := s0.type_multiple_of_32;
    s0.type_multiple_of_32 := tmp;
    pop *)
-  VAR reg: Regno;
   BEGIN
     IF u.debug THEN
       u.wr.Cmd   ("exchange");
@@ -4473,29 +4959,14 @@ PROCEDURE exchange (u: U; type: MType; type_multiple_of_32: ZType; <*UNUSED*>ord
     <* ASSERT CG_Bytes[type_multiple_of_32] >= CG_Bytes[type] *>
 
     IF TypeIs64(type) THEN
-      (* Push arbitrary value for the first compare. *)
-      u.vstack.pushimmT(TZero, Type.Word64);
-      u.vstack.swap();
-      compare_exchange_helper(u, type);
-      u.vstack.unlock();
-      u.vstack.pushnew(type, Force.regset, RegSet{EAX, EDX});
-      RETURN;
-    END;
-
-    WITH newValue       = u.vstack.pos(0, "exchange"),
-         atomicVariable = u.vstack.pos(1, "exchange") DO
-      u.vstack.unlock();
-      u.vstack.find(newValue, Force.anyreg);
-      u.vstack.find(atomicVariable, Force.anyreg);
-      reg := u.vstack.op(newValue).reg[0];
-      u.cg.lock_exchange(u.vstack.op(atomicVariable), u.vstack.op(newValue), type);
-      u.vstack.discard(2);
-      u.vstack.unlock();
-      u.vstack.pushnew(type, Force.regset, RegSet{reg});
+      Exchange64(u, type);
+    ELSE
+      Exchange32(u, type, type_multiple_of_32);
     END;
   END exchange;
 
 PROCEDURE compare_exchange_helper (x: U; type: Type) =
+(* LOCK CMPXCHG[8B] [s2], s0, with s1 as the value compared: pop(3) *)
   BEGIN
 
     x.vstack.unlock();
@@ -4513,10 +4984,11 @@ PROCEDURE compare_exchange_helper (x: U; type: Type) =
         x.proc_reguse[EBX] := TRUE;
       ELSE
         x.vstack.find(compareValueAndOldValueIfFailed, Force.regset, RegSet{EAX});
-        x.vstack.find(newValue, Force.anyreg);
+        x.vstack.find(newValue, Force.regset, OperandRegisters(type, RegSet{EAX}));
       END;
       x.vstack.find(atomicVariable, Force.anyreg);
       x.cg.lock_compare_exchange(x.vstack.op(atomicVariable), x.vstack.op(newValue), type);
+      x.vstack.newdest(x.vstack.op(compareValueAndOldValueIfFailed));
       x.vstack.discard(3);
     END;
 
@@ -4524,20 +4996,23 @@ PROCEDURE compare_exchange_helper (x: U; type: Type) =
 
 PROCEDURE compare_exchange (x: U; type: MType; type_multiple_of_32: ZType; result_type: IType;
                             <*UNUSED*>success, failure: MemoryOrder) =
-(* original := Mem[s2.A].type;
-   spurious_failure := whatever;
-   IF original = Mem[s1.A].type AND NOT spurious_failure THEN
-     Mem [s2.A].type := s0.type_multiple_of_32;
-     s2.result_type := 1;
-   ELSE
-     Mem [s2.A].type := original; x86 really does rewrite the original value, atomically
-     s2.result_type := 0;
+(* s2 is the address of the variable, s1 the address of the expected value,
+   s0 the desired value:
+   tmp := Mem[s2.A].type;
+   IF tmp = Mem[s1.A].type
+   THEN Mem[s2.A].type := s0.type_multiple_of_32; s2.result_type := 1;
+   ELSE Mem[s1.A].type := tmp;                    s2.result_type := 0;
    END;
-   pop(2);
-   This is permitted to fail spuriously.
-   That is, even if Mem[s2.a] = Mem[s1.a], we might
-     still go down the then branch.
-*)
+   pop(2)
+   As C11's atomic_compare_exchange_strong:
+       MOV EAX, [expected]        ; EDX:EAX for 8 bytes
+       LOCK CMPXCHG [var], desired ; CMPXCHG8B, desired in ECX:EBX
+       JE done
+       MOV [expected], EAX        ; failed: the value seen
+   done:
+       SETE result *)
+  VAR done: Label;
+      is64 := TypeIs64(type);
   BEGIN
 
     IF x.debug THEN
@@ -4551,9 +5026,43 @@ PROCEDURE compare_exchange (x: U; type: MType; type_multiple_of_32: ZType; resul
     <* ASSERT CG_Bytes[type_multiple_of_32] >= CG_Bytes[type] *>
     <* ASSERT CG_Bytes[result_type] = 4 *>
 
-    compare_exchange_helper(x, type);
+    x.vstack.unlock();
 
-    (* Get the zero flag into a register. Is there a better way? *)
+    WITH desired        = x.vstack.pos(0, "compare_exchange"),
+         expected       = x.vstack.pos(1, "compare_exchange"),
+         atomicVariable = x.vstack.pos(2, "compare_exchange") DO
+      IF is64 THEN
+        x.vstack.pushnew(type, Force.regset, RegSet{EAX, EDX});
+        x.vstack.lock(EAX);
+        x.vstack.lock(EDX);
+        x.vstack.find(desired, Force.regset, RegSet{ECX, EBX});
+        x.proc_reguse[EBX] := TRUE;
+      ELSE
+        x.vstack.pushnew(Type.Word32, Force.regset, RegSet{EAX});
+        x.vstack.lock(EAX);
+        x.vstack.find(desired, Force.regset, OperandRegisters(type, RegSet{EAX}));
+      END;
+      WITH oldValue = x.vstack.pos(0, "compare_exchange") DO
+        x.vstack.find(expected, Force.anyreg);
+        x.vstack.find(atomicVariable, Force.anyreg);
+        IF is64 THEN
+          x.cg.load_ind(EAX, x.vstack.op(expected), 0, Type.Word32);
+          x.cg.load_ind(EDX, x.vstack.op(expected), 4, Type.Word32);
+        ELSE
+          x.cg.load_ind(EAX, x.vstack.op(expected), 0, type);
+        END;
+        x.cg.lock_compare_exchange(x.vstack.op(atomicVariable), x.vstack.op(desired), type);
+        done := x.next_label();
+        x.cg.brOp(Cond.E, done);
+        x.cg.store_ind(x.vstack.op(oldValue), x.vstack.op(expected), 0, type);
+        x.cg.set_label(done);
+        x.vstack.newdest(x.vstack.op(oldValue));
+      END;
+      x.vstack.discard(4);
+    END;
+
+    (* The zero flag, still as CMPXCHG left it (MOV and Jcc keep the
+       flags), into a byte. *)
 
     x.vstack.unlock();
     x.vstack.pushnew(Type.Word8, Force.mem);
@@ -4564,31 +5073,23 @@ PROCEDURE compare_exchange (x: U; type: MType; type_multiple_of_32: ZType; resul
 
   END compare_exchange;
 
-PROCEDURE fence (u: U; <*UNUSED*>order: MemoryOrder) =
-(*
- * Exchanging any memory with any register is a serializing instruction.
- *)
+PROCEDURE fence (u: U; order: MemoryOrder) =
+(* Only a Sequential fence orders anything x86 does not already order: a
+   store before it with a load after it. *)
   BEGIN
     IF u.debug THEN
       u.wr.Cmd   ("fence");
       u.wr.NL    ();
     END;
 
-    <* ASSERT u.call # NIL *>
     <* ASSERT u.current_proc # NIL *>
 
-    u.vstack.unlock();
-
-    IF u.current_proc.fenceVar = NIL THEN
-      u.current_proc.fenceVar := get_temp_var(u, Type.Word32, 4, 4);
+    IF order = MemoryOrder.Sequential THEN
+      u.cg.lock_or_top_of_stack();
     END;
-    u.vstack.push(MVar{u.current_proc.fenceVar, mvar_type := Type.Word32});
-    u.vstack.pushnew(Type.Word32, Force.anyreg);
-    EVAL u.vstack.dobin(Op.oXCHG, TRUE, TRUE, Type.Word32);
-    u.vstack.discard(1);
   END fence;
 
-CONST AtomicOpToOp = ARRAY AtomicOp OF Op { Op.oXADD, Op.oXADD, Op.oOR, Op.oAND, Op.oXOR };
+CONST AtomicOpToOp = ARRAY AtomicOp OF Op { Op.oADD, Op.oSUB, Op.oOR, Op.oAND, Op.oXOR };
 CONST AtomicOpName = ARRAY AtomicOp OF TEXT { "add", "sub", "or", "and", "xor" };
 CONST AtomicAddSub = SET OF AtomicOp { AtomicOp.Add, AtomicOp.Sub };
 
@@ -4599,14 +5100,20 @@ PROCEDURE fetch_and_op (x: U; atomic_op: AtomicOp; type: MType; type_multiple_of
    s1.type_multiple_of_32 := original;
    pop
 
-=> store the new value, return the old value
+Add and Sub of up to 4 bytes are LOCK XADD (of the operand negated, for
+Sub).  The others, and the 8-byte operations, are a compare-exchange loop:
 
-Generally we use interlocked compare exchange loop.
-Some operations can be done better though.
+    mov oldValue, [atomicVariable] ; oldValue is EAX or EDX:EAX
+retry:
+    mov newValue, oldValue         ; newValue is ECX:EBX for 8 bytes
+    op  newValue, operand
+    lock cmpxchg[8b] [atomicVariable], newValue
+    jne retry                      ; failed: EAX or EDX:EAX is the value seen
+    ; EAX or EDX:EAX holds the old value
 *)
   VAR retry: Label;
+      reg: Regno;
       is64 := TypeIs64(type);
-      addSub := (NOT is64) AND atomic_op IN AtomicAddSub;
   BEGIN
     IF x.debug THEN
       x.wr.Cmd   ("fetch_and_op");
@@ -4618,54 +5125,68 @@ Some operations can be done better though.
 
     <* ASSERT CG_Bytes[type_multiple_of_32] >= CG_Bytes[type] *>
 
+    IF (NOT is64) AND atomic_op IN AtomicAddSub THEN
+      IF atomic_op = AtomicOp.Sub THEN
+        x.vstack.doneg();         (* s0, the operand *)
+      END;
+      x.vstack.unlock();
+      WITH operand        = x.vstack.pos(0, "fetch_and_op"),
+           atomicVariable = x.vstack.pos(1, "fetch_and_op") DO
+        x.vstack.find(operand, Force.regset, OperandRegisters(type));
+        x.vstack.find(atomicVariable, Force.anyreg);
+        reg := x.vstack.op(operand).reg[0];
+        x.cg.lock_exchange_add(x.vstack.op(atomicVariable), x.vstack.op(operand), type);
+        x.vstack.newdest(x.vstack.op(operand));
+        x.vstack.discard(2);
+      END;
+      x.vstack.unlock();
+      x.vstack.pushnew(type_multiple_of_32, Force.regset, RegSet{reg});
+      ZeroExtend(x, type);
+      RETURN;
+    END;
+
     x.vstack.unlock();
 
-    IF addSub THEN
-      x.vstack.pushnew(type, Force.anyreg); (* any? *)
-      x.vstack.pushnew(type, Force.anyreg); (* any? *)
-    ELSIF is64 THEN
-      x.vstack.pushnew(type, Force.regset, RegSet{EDX, EAX});
-      x.vstack.pushnew(type, Force.regset, RegSet{ECX, EBX});
-      x.proc_reguse[EBX] := TRUE;
-    ELSE
-      x.vstack.pushnew(type, Force.regset, RegSet{EAX});
-      x.vstack.pushnew(type, Force.anyreg);
-    END;
-    
-(*
-    mov oldValue, mem-or-reg; oldValue is EAX or EDX:EAX
-retry:
-    mov newValue, oldValue; oldValue is EAX or EDX:EAX
-    op  newValue, secondOperand; newValue is whatever register allocator decides, or ECX:EBX
-    lock cmpxchg[8b] BYTE OR WORD or DWORD or QWORD PTR [atomicVariable], newValue
-    ; original value is in EAX or EDX:EAX, eq or ne.
-    jne retry
-    ; EAX or EDX:EAX contains old value
-*)
-    WITH newValue       = x.vstack.pos(0, "fetch_and_op"),
-         oldValue       = x.vstack.pos(1, "fetch_and_op"),
-         operand        = x.vstack.pos(2, "fetch_and_op"),
-         atomicVariable = x.vstack.pos(3, "fetch_and_op") DO
-      IF CG_Bytes[type] < 4 THEN
-        x.vstack.find(operand, Force.anyreg);
-      ELSE
-        x.vstack.find(operand, Force.any);
-      END;
-      (* x.vstack.find(atomicVariable, Force.any); bug *)
-      x.vstack.find(atomicVariable, Force.anyreg);
-      
-      IF addSub THEN
-        IF atomic_op = AtomicOp.Sub THEN
-          x.vstack.doneg(operand);
+    WITH operand        = x.vstack.pos(0, "fetch_and_op"),
+         atomicVariable = x.vstack.pos(1, "fetch_and_op") DO
+
+      IF is64 THEN
+        (* Every other register is taken: the operand stays an immediate
+           or in memory, and one in registers goes to memory.  (find with
+           Force.mem would also load, and lock, one already in memory, and
+           would store an 8-byte immediate as one 4-byte MOV.) *)
+        IF x.vstack.loc(operand) = OLoc.register THEN
+          x.vstack.find(operand, Force.mem);
         END;
-        x.cg.write_lock_prefix();
-        x.cg.binOp(AtomicOpToOp[atomic_op], x.vstack.op(newValue), x.vstack.op(operand));
-        x.vstack.doneg(operand);
-        x.cg.binOp(AtomicOpToOp[atomic_op], x.vstack.op(oldValue), x.vstack.op(operand));
+        x.vstack.unlock();
+        x.vstack.pushnew(type, Force.regset, RegSet{EAX, EDX});
+        x.vstack.lock(EAX);
+        x.vstack.lock(EDX);
+        x.vstack.pushnew(type, Force.regset, RegSet{ECX, EBX});
+        x.vstack.lock(ECX);
+        x.vstack.lock(EBX);
+        x.proc_reguse[EBX] := TRUE;
       ELSE
-        x.cg.load_ind(EAX, x.vstack.op(atomicVariable), 0, type);
+        x.vstack.pushnew(type_multiple_of_32, Force.regset, RegSet{EAX});
+        x.vstack.lock(EAX);
+        x.vstack.pushnew(type_multiple_of_32, Force.regset, OperandRegisters(type, RegSet{EAX}));
+        x.vstack.lock(x.vstack.reg(x.vstack.pos(0, "fetch_and_op")));
+        IF CG_Bytes[type] < 4 THEN
+          x.vstack.find(operand, Force.anyreg);
+        ELSE
+          x.vstack.find(operand, Force.any);
+        END;
+      END;
+
+      WITH newValue = x.vstack.pos(0, "fetch_and_op"),
+           oldValue = x.vstack.pos(1, "fetch_and_op") DO
+        x.vstack.find(atomicVariable, Force.anyreg);
+
         IF is64 THEN
-          x.cg.load_ind(EDX, x.vstack.op(atomicVariable), 4, type);
+          x.cg.load_ind(EAX, x.vstack.op(atomicVariable), 0, Type.Word32);
+          x.cg.load_ind(EDX, x.vstack.op(atomicVariable), 4, Type.Word32);
+        ELSE
+          x.cg.load_ind(EAX, x.vstack.op(atomicVariable), 0, type);
         END;
         retry := x.next_label();
         x.cg.set_label(retry);
@@ -4673,13 +5194,11 @@ retry:
         x.cg.binOp(AtomicOpToOp[atomic_op], x.vstack.op(newValue), x.vstack.op(operand));
         x.cg.lock_compare_exchange(x.vstack.op(atomicVariable), x.vstack.op(newValue), type);
         x.cg.brOp(Cond.NE, retry);
+        x.vstack.newdest(x.vstack.op(newValue));
+        x.vstack.newdest(x.vstack.op(oldValue));
       END;
-      x.vstack.newdest(x.vstack.op(atomicVariable)); (* Is this needed? Probably. *)
-      x.vstack.newdest(x.vstack.op(operand));        (* Is this needed? *)
-      x.vstack.newdest(x.vstack.op(newValue));       (* Is this needed? *)
-      x.vstack.newdest(x.vstack.op(oldValue));       (* Is this needed? *)
 
-      (* Store the new value (already done), return the old value (these discard/swaps). *)
+      (* var, operand, old, new => old *)
       x.vstack.discard(1);
       x.vstack.swap();
       x.vstack.discard(1);

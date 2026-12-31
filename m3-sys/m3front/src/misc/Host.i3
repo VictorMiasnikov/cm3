@@ -26,7 +26,6 @@ VAR (* misc. options *)
   init_floats   : BOOLEAN := FALSE; (* initialize all floats to zero *)
   vs_debug      : BOOLEAN := FALSE; (* print version stamp debugging *)
   load_map      : BOOLEAN := TRUE;  (* print unit's load map as a comment *)
-  stack_walker  : BOOLEAN := TRUE;  (* use the Target specified stack walker *)
 
   nested_calls : BOOLEAN := FALSE;
   (* can calls to procedures be nested? *)
@@ -51,6 +50,8 @@ VAR (* misc. options *)
 VAR (* runtime checks *)
   doNarrowChk : BOOLEAN := TRUE;
   doRangeChk  : BOOLEAN := TRUE;
+  doOverflowChk : BOOLEAN := FALSE;
+  (* INTEGER and LONGINT arithmetic aborts on overflow; see OverflowChk *)
   doReturnChk : BOOLEAN := TRUE;
   doCaseChk   : BOOLEAN := TRUE;
   doTCaseChk  : BOOLEAN := TRUE;

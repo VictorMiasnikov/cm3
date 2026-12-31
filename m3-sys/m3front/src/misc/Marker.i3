@@ -44,7 +44,13 @@ PROCEDURE PushExit (l_stop: CG.Label);
 PROCEDURE ExitOK   (): BOOLEAN;
 
 (* TRY-PASSING (RAISES) *)
-PROCEDURE PushRaises (l_start, l_stop: CG.Label;  ex: ESet.T;  info: CG.Var);
+PROCEDURE PushRaises (l_start, l_stop: CG.Label;  ex: ESet.T;  info: CG.Var;
+                      l_stopBody: CG.Label := CG.No_label);
+(* A procedure's RAISES clause.  Under a stack walker, 'l_stopBody' is the
+   label of the code that checks an exception leaving the procedure against
+   the clause, with its activation in 'info', and 'l_stop' that of its
+   landing pad; NextHandler then treats the clause as a handler.  Without
+   a stack walker, 'info' is the RAISES frame and 'l_stopBody' is unused. *)
 
 (* PROCEDURE-RETURN *)
 PROCEDURE PushProcedure (t: Type.T;  v: Variable.T;  cc: CG.CallingConvention);
@@ -64,6 +70,29 @@ PROCEDURE PushFrame (frame: CG.Var;  class: M3RT.HandlerClass);
 PROCEDURE PopFrame (frame: CG.Var);
 (* generate code to link and unlink 'frame' from the global
    stack of exception frames *)
+
+PROCEDURE DeclareCatchInfo (): CG.Var;
+PROCEDURE CatchActivation (handler: CG.Label;
+                           READONLY catches: ARRAY OF CG.TypeUID;
+                           info: CG.Var);
+PROCEDURE PassCaught (from, to: CG.Var);
+PROCEDURE LoadCaught (info: CG.Var);
+(* Under a stack walker (ex_stack), the info of a TRY, TRY-FINALLY, LOCK or
+   checked RAISES clause is two words.  The first is NIL, or a code above,
+   or the address of the activation of the exception its landing pad
+   caught: the heap copy that RTExStack.Raise threw.  The second is that
+   activation's argument.  The frame, which the collector scans as an
+   ambiguous root, so pins the activation, and keeps the argument alive,
+   which the activation's untraced argument word does not.
+
+   CatchActivation generates the landing pad (CG.Landing_pad), which takes
+   the address of the activation in flight, and stores it and its argument
+   in 'info'.  PassCaught hands both words to an enclosing handler in the
+   same procedure.  LoadCaught pushes the activation's address, for
+   ResumeRaise, having stored the argument from 'info' back into it: the
+   argument is then live in the frame for as long as the handler holds the
+   activation, including across a FINALLY clause that raises and handles
+   exceptions of its own. *)
 
 PROCEDURE SetLock (acquire: BOOLEAN;  var: CG.Var;  offset: INTEGER);
 (* generate the call to acquire or release a mutex *)

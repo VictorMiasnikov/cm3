@@ -122,8 +122,8 @@ TYPE
   END;
 
 CONST
-  IntfExtensions = ARRAY OF TEXT { ".ic", ".is", ".io", "_i.o" }; (* derived from .i3 *)
-  ImplExtensions = ARRAY OF TEXT { ".mc", ".ms", ".mo", "_m.o" }; (* derived from .m3 *)
+  IntfExtensions = ARRAY OF TEXT { ".ic", ".is", ".io", "_i.o", ".i3.obj", ".i3.o", ".i3.s", "_i.s" }; (* derived from .i3 *)
+  ImplExtensions = ARRAY OF TEXT { ".mc", ".ms", ".mo", "_m.o", ".m3.obj", ".m3.o", ".m3.s", "_m.s" }; (* derived from .m3 *)
   CExtensions    = ARRAY OF TEXT { ".s", ".o", ".obj" };          (* derived from .c, .cpp *)
   SExtensions    = ARRAY OF TEXT { ".o", ".obj" };                (* derived from .s *)
   NoExtension    = ARRAY OF TEXT { "" };
@@ -398,10 +398,6 @@ CONST
     Builtin {"build_shared",                  DoShared,          0, FALSE},
     Builtin {"build_standalone",              DoStandalone,      0, FALSE},
 
-    (* derived files *)
-    Builtin {"m3_compile_only",               DoCompileOnly,     0, FALSE},
-    Builtin {"m3_finish_up",                  DoFinishUp,        0, FALSE},
-
     (* predefined system libraries *)
     Builtin {"import_sys_lib",                DoImportSysLib,    1, FALSE},
 
@@ -433,6 +429,7 @@ CONST
     Builtin {"Module",                        DoModuleX,         1, FALSE},
     Builtin {"h_source",                      DoHSource,         1, FALSE},
     Builtin {"c_source",                      DoCSource,         1, FALSE},
+    Builtin {"cpp_source",                    DoCppSource,       1, FALSE},
     Builtin {"s_source",                      DoSSource,         1, FALSE},
     Builtin {"ship_source",                   DoShipSource,      1, FALSE},
 
@@ -552,12 +549,15 @@ PROCEDURE InitBuiltins (t: T) =
       Quake.Define (t, "VISIBLE",  "");
       Quake.Define (t, "CR",       Wr.EOL);
       Quake.Define (t, "SL",       M3Path.SlashText);
-
       DefineArray (t, "intf_extensions", IntfExtensions);
       DefineArray (t, "impl_extensions", ImplExtensions);
       DefineArray (t, "c_extensions",    CExtensions);
       DefineArray (t, "s_extensions",    SExtensions);
+
       DefineArray (t, "no_extension",    NoExtension);
+
+      (* Advertise support so config can adapt to older/newer cm3. *)
+      Quake.Define (t, "SupportBulkC", "")
 
     EXCEPT Quake.Error (msg) =>
       Msg.FatalError (NIL, "unable to define M3/quake builtins: ", msg);
@@ -928,36 +928,6 @@ PROCEDURE DoStandalone (m: QMachine.T;  <*UNUSED*> n_args: INTEGER) =
     t.build_shared := FALSE;
   END DoStandalone;
 
-PROCEDURE DoCompileOnly (m: QMachine.T;  <*UNUSED*> n_args: INTEGER)
-  RAISES {Quake.Error} =
-  VAR t := Self (m);
-  BEGIN
-    GenM3Exports (t, "%% compile only");
-    IF (t.mode = MM.Build) THEN
-      Builder.JustCompile (t.units, SysLibs (t), t);
-      InstallDerived (t, M3Web);
-      InstallSources (t);
-    END;
-    DeleteDeriveds (t, M3Web, NoExtension);
-    InitGlobals (t);  (* forget about the accumulated sources... *)
-  END DoCompileOnly;
-
-PROCEDURE DoFinishUp (m: QMachine.T;  <*UNUSED*> n_args: INTEGER)
-  RAISES {Quake.Error} =
-  VAR t := Self (m);
-  BEGIN
-    IF (t.units.head # NIL) THEN
-      GenM3Exports (t, "%% finish up");
-      IF (t.mode = MM.Build) THEN
-        Builder.JustCompile (t.units, SysLibs (t), t);
-        InstallDerived (t, M3Web);
-        InstallSources (t);
-      END;
-      DeleteDeriveds (t, M3Web, NoExtension);
-      InitGlobals (t);  (* forget about the accumulated sources... *)
-    END;
-  END DoFinishUp;
-
 (*-------------------------------------------- predefined system libraries --*)
 
 PROCEDURE DoImportSysLib (m: QMachine.T;  <*UNUSED*> n_args: INTEGER)
@@ -1219,6 +1189,17 @@ PROCEDURE DoCSource (m: QMachine.T;  <*UNUSED*> n_args: INTEGER)
   BEGIN
     AddSource (t, nm, UK.C, hidden := TRUE);
   END DoCSource;
+
+(* Sometimes it is sufficient to have .c extension and pass
+ * a command line flag to compiler to interpret the file as C++.
+ * Sometimes instead it is desirable to change the extension.
+ *)
+PROCEDURE DoCppSource (m: QMachine.T;  <*UNUSED*> n_args: INTEGER)
+  RAISES {Quake.Error} =
+  VAR t := Self (m);  nm := PopID (t);
+  BEGIN
+    AddSource (t, nm, UK.CPP, hidden := TRUE);
+  END DoCppSource;
 
 PROCEDURE DoSSource (m: QMachine.T;  <*UNUSED*> n_args: INTEGER)
   RAISES {Quake.Error} =
@@ -1518,7 +1499,7 @@ PROCEDURE DoProgramX (m: QMachine.T;  <*UNUSED*> n_args: INTEGER) RAISES {Quake.
 
 PROCEDURE BuildProgram (t: T;  nm: M3ID.T)
   RAISES {Quake.Error} =
-  CONST Extras = ARRAY OF TEXT { "_m3main.c","_m3main.o","_m3main.obj", "_m3responsefile0.txt", M3Web, M3TFile };
+  CONST Extras = ARRAY OF TEXT { "_m3main.c", "_m3main.cpp", "_m3main.o","_m3main.obj", "_m3responsefile0.txt", M3Web, M3TFile };
   CONST Junk = ARRAY OF TEXT { ".map", ".lst", ".pdb" };
   VAR name := M3ID.ToText (nm);
   BEGIN
@@ -2370,7 +2351,8 @@ PROCEDURE GenM3Exports (t: T;  header: TEXT)
 
 (*------------------------------------------------------------- "-T" files --*)
 (* We don't need -T files any more.  This function is just here
-   for backward compatibility with m3tk tools like stablegen... *)
+   for backward compatibility with m3tk tools like stablegen, network objects,
+   and the language server... So sort of important. *)
 
 PROCEDURE DoGenTFile (m: QMachine.T;  <*UNUSED*> n_args: INTEGER)
   RAISES {} =

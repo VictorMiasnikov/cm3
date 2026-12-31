@@ -4,6 +4,8 @@
 
 /* Last modified on Wed Jul 30 13:55:56 EST 1997 by hosking    */
 
+#error This file is no longer used. Things do work, but not like this.
+
 #ifndef INCLUDED_M3CORE_H
 #include "m3core.h"
 #endif
@@ -39,7 +41,7 @@ typedef struct {
   int lock;
 } Frame;
 
-#define FrameLock 0x12345678
+#define FrameLock ((long)((sizeof(size_t) >= 8) ? 0x1234567890 : 0x12345678))
 
 /*---------------------------------------------------------------------------*/
 /* PROCEDURE CurrentFrame (VAR(*OUT*) f: Frame)
@@ -120,20 +122,6 @@ void RTStack__PrevFrame (Frame* callee, Frame* caller)
     caller->sp = caller->fp = caller->pc = 0;
   caller->ctxt = callee->ctxt;
   if (caller->lock != FrameLock) abort();
-}
-
-void RTStack__Unwind (Frame* target)
-{
-  greg_t *reg = target->ctxt.uc_mcontext.gregs;
-
-  RTStack__SaveRegsInStack();
-
-  if (target->lock != FrameLock) abort();
-  reg[REG_PC] = (greg_t)target->pc + 8;/* for return address */
-  reg[REG_nPC] = reg[REG_PC] + 4;
-  reg[REG_SP] = (greg_t)target->sp;
-  reg[REG_O7] = target->sp->fr_savpc;
-  setcontext(&target->ctxt);
 }
 
 #ifdef __cplusplus

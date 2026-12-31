@@ -130,9 +130,7 @@ PROCEDURE Compile1 (p: P): Stmt.Outcomes =
     catches := ARRAY[0..0] OF CG.TypeUID{0};
   BEGIN
     (* declare and initialize the info record *)
-    info := CG.Declare_local (M3ID.NoID, Target.Address.size, Target.Address.align,
-                              CG.Type.Addr, 0, in_memory := TRUE,
-                              up_level := FALSE, f := CG.Never);
+    info := Marker.DeclareCatchInfo ();
     CG.Load_nil ();
     CG.Store_addr (info, M3RT.EA_exception);
 
@@ -147,13 +145,21 @@ PROCEDURE Compile1 (p: P): Stmt.Outcomes =
     Marker.PopFinally (returnSeen, exitSeen);
 
     CG.Jump (lab+2);
+
+    (* End the try block before the landing pad so that the finally handler
+       code (which follows at lab+2) is OUTSIDE the inner try region.  This
+       prevents exceptions raised inside the finally clause (e.g. by
+       ResumeRaiseEx) from being re-caught by this same catch, which would
+       create an infinite loop.  Any such exceptions propagate naturally to
+       an enclosing outer try block instead. *)
+    CG.End_try ();
+
     CG.Set_label (lab+1);
-    CG.Landing_pad(lab+1, catches);
-    CG.Store_addr (info);
+    Marker.CatchActivation (lab+1, catches, info);
     CG.Set_label (lab+2);
 
     (* set the "Compiler.ThisException()" globals *)
-    TryStmt.PushHandler (info, 0, direct := FALSE);
+    TryStmt.PushHandler (info, 0, direct := FALSE, maybeCode := TRUE);
 
     (* compile the handler *)
     Scanner.offset := p.forigin;
@@ -161,10 +167,15 @@ PROCEDURE Compile1 (p: P): Stmt.Outcomes =
       xc := Stmt.Compile (p.finally);
 
     IF (Outcome.FallThrough IN xc) THEN
-      (* exceptional outcome? *)
-      CG.Load_addr (info, M3RT.EA_exception, Target.Address.align);
-      CG.Load_nil ();
-      CG.If_compare (CG.Type.Addr, CG.Cmp.EQ, lab+3, CG.Always);
+      (* exceptional outcome?  No exception is pending only if the body
+         fell through to here; where it cannot (it ends in a RETURN, an
+         EXIT or a RAISE) there is nothing to test, and no path from the
+         FINALLY clause to the statement after the TRY. *)
+      IF (Outcome.FallThrough IN oc) THEN
+        CG.Load_addr (info, M3RT.EA_exception, Target.Address.align);
+        CG.Load_nil ();
+        CG.If_compare (CG.Type.Addr, CG.Cmp.EQ, lab+3, CG.Always);
+      END;
 
       IF (exitSeen) THEN
         xx := CG.Next_label ();
@@ -191,7 +202,7 @@ PROCEDURE Compile1 (p: P): Stmt.Outcomes =
       (* resume the exception *)
       proc := RunTyme.LookUpProc (RunTyme.Hook.ResumeRaiseEx);
       Procedure.StartCall (proc);
-      CG.Load_addr (info, 0, Target.Address.align);
+      Marker.LoadCaught (info);
       CG.Pop_param (CG.Type.Addr);
       Procedure.EmitCall (proc);
       CG.Set_label (lab+3, barrier := TRUE);
@@ -199,7 +210,6 @@ PROCEDURE Compile1 (p: P): Stmt.Outcomes =
 
     (* restore the "Compiler.ThisException()" globals *)
     TryStmt.PopHandler ();
-    CG.End_try ();
 
     o := Stmt.Outcomes {};
     IF Outcome.FallThrough IN xc THEN o := oc END;
@@ -235,8 +245,8 @@ PROCEDURE Compile2 (p: P): Stmt.Outcomes =
     IF (Outcome.FallThrough IN oc) THEN
       Marker.PopFrame (frame);
       CG.Start_call_direct (p.handler.cg_proc, p.handler.level, CG.Type.Void);
-      (* Shouldn't we pass the activation parameter here?
-         What value do we pass? *)
+      CG.Load_nil ();  (* no exception *)
+      CG.Pop_param (CG.Type.Addr);
       CG.Call_direct (p.handler.cg_proc, CG.Type.Void);
     END;
     CG.Set_label (lab+1, barrier := TRUE);
@@ -338,7 +348,7 @@ PROCEDURE Compile3 (p: P): Stmt.Outcomes =
     CG.Set_label (lab+1, barrier := TRUE);
 
     (* set the "Compiler.ThisException()" globals *)
-    TryStmt.PushHandler (frame, M3RT.EF1_info, direct := TRUE);
+    TryStmt.PushHandler (frame, M3RT.EF1_info, direct := TRUE, maybeCode := TRUE);
 
     (* compile the handler *)
     Scanner.offset := p.forigin;

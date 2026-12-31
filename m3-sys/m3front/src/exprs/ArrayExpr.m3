@@ -660,15 +660,18 @@ PROCEDURE ConstSubscript
 (* EXPORTED: *) 
 PROCEDURE ShapeCheckNeeded (expr: Expr.T): BOOLEAN =
 (* PRE: If expr is an array constructor, it is top-level and Checked. *)
-(* If expr is an array constructor, assigning expr will require CT or RT array
-   shape check. (Otherwise, ArrayExpr will take care of shape checks.) *)
+(* Assigning expr requires a RT array shape check by the assignment.  That
+   is so unless expr is an array constructor that takes care of the shape
+   checks itself: any other array (a designator, a call, a named constant)
+   has the shape it has, and nothing else compares it with the assigned
+   variable's. *)
 (* Will look through a ConsExpr. *)
   VAR top: T;
   BEGIN
     top := ArrayConstrExpr (expr);
-    IF top = NIL THEN RETURN FALSE END;
+    IF top = NIL THEN RETURN TRUE END;
     <* ASSERT NOT top.isNested *>
-    IF top.isNamedConst THEN RETURN FALSE END;
+    IF top.isNamedConst THEN RETURN TRUE END;
     <* ASSERT top.state >= StateTyp.Representing *>
       (* ^So targetType is final. *)
     IF top.targetType = NIL THEN RETURN TRUE END;
@@ -813,7 +816,8 @@ PROCEDURE CommonEltPack
    eltPackInconsistent, if element packings are unequal.
    otherwise, the common eltPack. *)
 (* PRE: Both superType and subType are assignable to top.levels^[depth].repType *)
-(* PRE: subType <: superType, not necessarily properly. *)
+(* PRE: subType <: superType, not necessarily properly, at the top level;
+   below it the two are swapped where the open one is subType. *)
 
   VAR result: INTEGER;
   VAR superIndexType, superEltType: Type.T; 
@@ -831,6 +835,17 @@ PROCEDURE CommonEltPack
         := ArrayType.Split
              (superType, (*VAR*)superIndexType, (*VAR*)superEltType);
       <* ASSERT subIsArray = superIsArray *>
+      IF superIndexType # NIL AND subIndexType = NIL THEN
+        (* The caller chose superType by its top level, and openness can
+           differ deeper: ARRAY OF A3 against ARRAY OF ARRAY OF INTEGER
+           has A3 fixed where ARRAY OF INTEGER is open.  Make superType
+           the open one at this level. *)
+        VAR t := superType; BEGIN superType := subType; subType := t END;
+        VAR t := superIndexType; BEGIN
+          superIndexType := subIndexType; subIndexType := t END;
+        VAR t := superEltType; BEGIN
+          superEltType := subEltType; subEltType := t END;
+      END;
       IF NOT subIsArray THEN result := eltPackIrrelevant;
       ELSE
         IF superIndexType # NIL
@@ -1032,6 +1047,21 @@ PROCEDURE Represent (top: T) =
       END;
     END;
     
+    (* An empty level has no elements, so the levels inside it get no
+       length from any argument: give them length zero, or a dynamic
+       level's run-time dope would carry no length at all. *)
+    VAR empty := FALSE;
+    BEGIN
+      FOR depth := 0 TO deepestArrayDepth DO
+        WITH levelInfo = top.levels^[depth] DO
+          IF empty AND levelInfo.staticLen = Expr.lengthNonStatic THEN
+            levelInfo.staticLen := 0;
+          END;
+          IF levelInfo.staticLen = 0 THEN empty := TRUE END;
+        END;
+      END;
+    END;
+
     (* Construct the repType for the top-level constructor. *)
     IF top.targetType = NIL
     THEN (* repType comes solely from the array constructor and its semType.
@@ -1636,7 +1666,7 @@ PROCEDURE InnerPrep (top: T) =
          emitted.  Also, we gen code to store address of heap-allocated temp
          therein, so GC will leave it alone. *)
       name
-        := M3ID.Add ("Heap temp ptr, line " & Fmt.Int (top.origin MOD 100000));
+        := M3ID.Add ("HeapTempPtr_line_" & Fmt.Int (top.origin MOD 100000));
       top.heapTempPtrVar
         := CG.Declare_local
              (name, Target.Address.size, Target.Address.align, CG.Type.Addr,
@@ -1669,10 +1699,13 @@ PROCEDURE InnerPrep (top: T) =
   END InnerPrep;
 
 PROCEDURE GenCopyOpenArgValueDyn
-  (top, constr: T; argDopeAddrVal: CG.Val; eltAlign: Type.BitAlignT) =
+  (top, constr: T; argDopeAddrVal: CG.Val; eltAlign: Type.BitAlignT;
+   argRepType: Type.T;  barrier: BOOLEAN) =
 (* PRE: TOS is a CG.Val for address (w/in LHS) to copy to. *)
 (* PRE: top.shallowestDynDepth >= 0 *)
-  VAR staticFlatEltCt: INTEGER;
+(* 'argRepType' is the argument's (open array) type; 'barrier' asks for the
+   read barrier on the references the copy loads. *)
+  VAR staticFlatEltCt, eltBytes: INTEGER;  dst, src, nBytes, n: CG.Val;
   BEGIN
     (* Target address: *)
     CG.ForceStacked ();
@@ -1693,7 +1726,31 @@ PROCEDURE GenCopyOpenArgValueDyn
     END;
 (* TODO: call NoteWrite, as needed. *)
 
+    IF NOT barrier THEN
+      CG.Copy_n (Target.Byte, overlap := FALSE);
+      RETURN;
+    END;
+    eltBytes := OpenArrayType.EltPack (argRepType) DIV Target.Byte;
+    nBytes := CG.Pop ();
+    src := CG.Pop ();
+    dst := CG.Pop ();
+    CG.Push (dst);
+    CG.ForceStacked ();
+    CG.Push (src);
+    CG.ForceStacked ();
+    CG.Push (nBytes);
     CG.Copy_n (Target.Byte, overlap := FALSE);
+    CG.Free (src);
+    CG.Push (nBytes);
+    CG.Load_intt (eltBytes);
+    CG.Div (Target.Integer.cg_type, CG.Sign.Positive, CG.Sign.Positive);
+    n := CG.Pop ();
+    CG.Free (nBytes);
+    CG.Push (dst);
+    CG.Free (dst);
+    RunTyme.EmitCheckLoadTracedBlock
+      (OpenArrayType.NonopenEltType (argRepType), n, eltBytes);
+    CG.Free (n);
   END GenCopyOpenArgValueDyn;
 
 PROCEDURE GenPushLHSEltsAddr
@@ -1868,8 +1925,30 @@ PROCEDURE PrepRecurse
                 (* Copy in the arg value. *)
                 GenPushLHSEltsAddr (top, argFlatOffset, eltAlign);
                 CG.Push (argAddrVal);
+                IF argOpenDepth > 0 THEN
+                  (* argAddrVal is the address of arg's dope: its elements. *)
+                  CG.Boost_addr_alignment (Target.Address.align);
+                  CG.Open_elt_ptr (eltAlign);
+                END;
                 <* ASSERT argLevelInfo.staticLen >= 0 *>
                 CG.Copy (constrEltPack, overlap := FALSE);
+                IF Expr.CopyNeedsBarrier (wArgExpr) THEN
+                  GenPushLHSEltsAddr (top, argFlatOffset, eltAlign);
+                  IF argOpenDepth = 0 THEN
+                    RunTyme.EmitCheckLoadTracedBlock (argRepType);
+                  ELSE
+                    VAR pack := OpenArrayType.EltPack (argRepType);
+                        n: CG.Val;
+                    BEGIN
+                      CG.Load_intt (constrEltPack DIV pack);
+                      n := CG.Pop ();
+                      RunTyme.EmitCheckLoadTracedBlock
+                        (OpenArrayType.NonopenEltType (argRepType), n,
+                         pack DIV Target.Byte);
+                      CG.Free (n);
+                    END;
+                  END;
+                END;
               ELSE
 
               (* The dynamic case.  top.shallowestDynDepth >= 0.
@@ -1951,14 +2030,18 @@ PROCEDURE PrepRecurse
                 GenPushLHSEltsAddr  (top, bitOffset := 0, eltAlign := eltAlign);
                 IF top.dynByteOffsetVal = NIL
                 THEN (* First time. Dynamic offset is zero. *)
-                  GenCopyOpenArgValueDyn (top, constr, argAddrVal, eltAlign);
+                  GenCopyOpenArgValueDyn (top, constr, argAddrVal, eltAlign,
+                                          argRepType,
+                                          Expr.CopyNeedsBarrier (wArgExpr));
                   PushDynBytesizeVal (top, depth + 1);
                   top.dynByteOffsetVal := CG.Pop ();
                 ELSE
                   CG.ForceStacked ();
                   CG.Push (top.dynByteOffsetVal);
                   CG.Index_bytes (Target.Byte);
-                  GenCopyOpenArgValueDyn (top, constr, argAddrVal, eltAlign);
+                  GenCopyOpenArgValueDyn (top, constr, argAddrVal, eltAlign,
+                                          argRepType,
+                                          Expr.CopyNeedsBarrier (wArgExpr));
                   IF wArgExpr # top.lastArgExpr THEN
                     CG.Push (top.dynByteOffsetVal);
                     PushDynBytesizeVal (top, depth + 1);
@@ -1982,6 +2065,11 @@ PROCEDURE PrepRecurse
 	       top.shallowestDynDepth < 0 OR depth + 1 = top.shallowestDynDepth *>
 	  <* ASSERT NOT OpenArrayType.Is (constr.semType ) *>
 	  <* ASSERT argFlatOffset >= 0 *>
+	  (* argFlatOffset is the last explicit argument's, which the fill
+	     copies.  eltAlign was set above only if that argument was not
+	     itself a constructor, so set it here for every case. *)
+	  eltAlign
+	    := CG.GCD (top.topEltsAlign, argFlatOffset MOD Target.Word.size);
           argConstr := ArrayConstrExpr (lArgExpr);
 	  CASE top.resultKind OF
 
@@ -2012,8 +2100,20 @@ PROCEDURE PrepRecurse
 
 	    (* Gen code for ARRAY[dotSsVal] := ARRAY[argCt-1] *)
 	    WITH constrLevelInfo = top.levels^[depth] DO
-	      GenPushLHSEltsAddr (top, bitOffset := 0, eltAlign := eltAlign);
+	      GenPushLHSEltsAddr
+	        (top, selfFlatOffset,
+	         CG.GCD (top.topEltsAlign, selfFlatOffset MOD Target.Word.size));
+	      (* ^The elements of this constructor, which lie selfFlatOffset
+	         into those of top when it is nested. *)
 	      CG.Push (dotSsVal);
+	      IF OpenArrayType.OpenDepth (constrLevelInfo.repType) > 1 THEN
+	        (* GenIndex steps by the innermost elements of an open array
+	           of open arrays.  This level's semType is fixed, so its
+	           elements have static size constrEltPack. *)
+	        CG.Load_intt
+	          (constrEltPack DIV OpenArrayType.EltPack (constrLevelInfo.repType));
+	        CG.Multiply (Target.Integer.cg_type);
+	      END;
 	      ArrayType.GenIndex (constrLevelInfo.repType); (* Addr to store to. *)
 	      GenPushLHSEltsAddr (top, argFlatOffset, eltAlign);
 	      (* ^Addr to fetch from -- where last explicit arg was assigned into
@@ -2113,7 +2213,7 @@ PROCEDURE Compile (top: T; StaticOnly: BOOLEAN) =
 
 (* Externally dispatched-to: *)
 PROCEDURE GenLiteral
-  (top: T; globalOffset: INTEGER; <*UNUSED*>type: Type.T;
+  (top: T; globalOffset: INTEGER; type: Type.T;
    inConstArea: BOOLEAN) =
 (* PRE: top.depth = 0 *)
   VAR allocSize : INTEGER;
@@ -2141,8 +2241,16 @@ PROCEDURE GenLiteral
       top.containingUnit := Module.Current ();
       top.globalOffset := globalOffset;
       IF top.repOpenDepth <= 0
+         OR (type # NIL AND NOT OpenArrayType.Is (Type.StripPacked (type)))
       THEN (* No dope.  globalOffset leads to space in a static area that our
-              caller has allocated for the array elements. *)
+              caller has allocated for the array elements.
+              This is so too when top is represented as an open array but
+              the literal is wanted as the fixed array 'type': the value of
+              a named constant, ARRAY OF T {...}, initializing a variable of
+              a fixed array type.  The constant is represented once, with
+              dope, for its own declaration; here only its elements go into
+              the variable.  (A dope went there, over the variable's first
+              elements.) *)
         top.globalEltsOffset := globalOffset;
       ELSE (* globalOffset leads to space in a static area that our
               caller has allocated for the dope only.
@@ -2227,7 +2335,7 @@ PROCEDURE InnerCompile (top: T; StaticOnly: BOOLEAN) =
       <* ASSERT top.buildTempVar # NIL *>
       <* ASSERT (top.finalVal = NIL) = (NOT UsesAssignProtocol (top)) *>
       IF top.finalVal = NIL THEN
-        CG.Load_addr_of_temp (top.buildTempVar, 0, top.topRepAlign)
+        CG.Load_addr_of (top.buildTempVar, 0, top.topRepAlign)
       ELSE
         IF top.state < StateTyp.Compiled THEN (* Don't copy twice. *)
           CG.Push (top.finalVal);

@@ -20,17 +20,19 @@ TYPE
   SMap = ARRAY Kind OF TEXT;
 
 CONST
+  (* Through 5.12.2, Unix used _i.o/_m.o and Windows .io/.mo; all targets now append the object suffix to .i3/.m3. *)
+
   Suffix = ARRAY OSKind OF SMap {
-  (* Unix *)       SMap { "", ".i3", ".ib", ".ic", "_i.s", "_i.o",
-                          ".m3", ".mb", ".mc", "_m.s", "_m.o",
+  (* Unix *)       SMap { "", ".i3", ".ib", ".ic", ".i3.s", ".i3.o",
+                          ".m3", ".mb", ".mc", ".m3.s", ".m3.o",
                           ".ig", ".mg", ".c", ".cpp", ".h", ".bc", ".s",
                           ".o", ".a", ".a", ".m3x", "", ".mx", ".tmpl" },
-  (* GrumpyUnix *) SMap { "", ".i3", ".ib", ".ic", "_i.s", "_i.o",
-                          ".m3", ".mb", ".mc", "_m.s", "_m.o",
+  (* GrumpyUnix *) SMap { "", ".i3", ".ib", ".ic", ".i3.s", ".i3.o",
+                          ".m3", ".mb", ".mc", ".m3.s", ".m3.o",
                           ".ig", ".mg", ".c", ".cpp", ".h", ".bc", ".s",
                           ".o", ".a", ".a", ".m3x", "", ".mx", ".tmpl" },
-  (* Win32 *)      SMap { "", ".i3", ".ib", ".ic", ".is", ".io",
-                          ".m3", ".mb", ".mc", ".ms", ".mo",
+  (* Windows *)    SMap { "", ".i3", ".ib", ".ic", ".i3.s", ".i3.obj",
+                          ".m3", ".mb", ".mc", ".m3.s", ".m3.obj",
                           ".ig", ".mg", ".c", ".cpp", ".h", ".bc", ".s",
                           ".obj",".lib",".lib",".m3x",".exe",".mx",".tmpl" },
   (* C++BackendWithAutomake *) SMap { "", ".i3", ".ib", ".ic", ".i3.s", ".i3.o",
@@ -48,7 +50,7 @@ CONST
                           "", "", "", "", "",
                           "", "", "", "", "", "", "",
                           "", "lib", "lib", "lib", "", "", "" },
-  (* Win32 *)      SMap { "", "", "", "", "", "",
+  (* Windows *)    SMap { "", "", "", "", "", "",
                           "", "", "", "", "",
                           "", "", "", "", "", "", "",
                           "", "", "", "", "", "","" },

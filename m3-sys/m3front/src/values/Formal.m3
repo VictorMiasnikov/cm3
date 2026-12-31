@@ -11,7 +11,7 @@ MODULE Formal;
 IMPORT M3, M3ID, CG, Value, ValueRep, Type, Error, Expr, ProcType;
 IMPORT KeywordExpr, OpenArrayType, RefType, CheckExpr, PackedType;
 IMPORT ArrayType, ArrayExpr, SetType, Host, NarrowExpr, M3Buf, Tracer;
-IMPORT Module, Variable, Procedure, UserProc, Target, M3RT;
+IMPORT Module, Variable, Procedure, UserProc, Target, M3RT, RunTyme;
 IMPORT RTIO, RTParams;
 
 VAR debug := FALSE;
@@ -166,6 +166,8 @@ PROCEDURE EmitDeclaration (formal: Value.T;  types_only, param: BOOLEAN) =
     typename := M3ID.NoID;
     indirect := FALSE;
     trace    := 0;
+    repType  : Type.T;
+    uid      : INTEGER;
   BEGIN
     IF (types_only) THEN
       trace := trace * 10 + 1;
@@ -186,6 +188,7 @@ PROCEDURE EmitDeclaration (formal: Value.T;  types_only, param: BOOLEAN) =
       END;
     ELSIF (param) THEN
       trace := trace * 10 + 2;
+      uid := t.cg_type;
       IF indirect THEN (* lo-level pass by reference. *)
         trace := trace * 10 + 3;
         size  := Target.Address.size;
@@ -195,14 +198,25 @@ PROCEDURE EmitDeclaration (formal: Value.T;  types_only, param: BOOLEAN) =
          * specifying it here would miss the indirection *)
       ELSE (* lo-level pass by value. *)
         trace := trace * 10 + 4;
-        EVAL Type.CheckInfo (TypeOf (t), info);
+        (* A scalar formal is represented as its type less any BITS FOR,
+           as the variable for it in the procedure's body is
+           (Variable.Check, Variable.Declare).  Declared so here, a
+           caller's view of the parameter and the procedure's agree. *)
+        repType := TypeOf (t);
+        IF NOT Type.IsStructured (repType) THEN
+          repType := Type.StripPacked (repType);
+          Type.Compile (repType);
+          uid := Type.GlobalUID (repType);
+          Type.Typename (repType, typename);
+        END;
+        EVAL Type.CheckInfo (repType, info);
         size  := info.size;
         align := info.alignment;
         mtype := info.mem_type;
       END;
 
       EVAL CG.Declare_param (t.name, size, align, mtype,
-                             t.cg_type, in_memory := FALSE, up_level := FALSE,
+                             uid, in_memory := FALSE, up_level := FALSE,
                              f := CG.Maybe, typename := typename);
     ELSE (* This is part of debug info for a signature. *)
 
@@ -531,6 +545,16 @@ PROCEDURE DoCheckArgs (VAR cs       : Value.CheckState;
             END;
         END; (*case*)
 
+        IF ok AND ArrayType.LayoutsDiffer (t, actSemType) THEN
+          (* The formal would index the actual's storage (or a copy of it,
+             made as it stands) by its own layout, and find the wrong
+             elements, with no diagnostic. *)
+          Err (slots[i], "CM3 restriction: an array whose rows of "
+                         & "non-byte-aligned elements are padded cannot be "
+                         & "passed as an open array of them (2.3.2): ");
+          ok := FALSE;
+        END;
+
         (* check to see if it's a reference and needs an implicit NARROW,
            which may generate a nested procedure call... *)
         IF (ok) AND Host.doNarrowChk
@@ -578,6 +602,29 @@ PROCEDURE ProcName (proc: Expr.T): TEXT =
 
 (*----------------------------------------------------------- caller code ---*)
 
+PROCEDURE PrepBarrieredCopy (formVal: T;  actExpr: Expr.T): CG.Val =
+  (* Copy the structured actual 'actExpr' of a VALUE or by-value READONLY
+     formal, which is not open, into a temporary, with the read barrier on
+     the references the copy loads, and return the temporary's address.
+     The barrier is a call, so the copy is made here, before the call's
+     parameters are passed. *)
+  VAR
+    info: Type.Info;
+    actRepType := Expr.RepTypeOf (actExpr);
+    tmp: CG.Var;
+  BEGIN
+    EVAL Type.CheckInfo (formVal.repType, info);
+    tmp := CG.Declare_temp (info.size, info.alignment, CG.Type.Struct,
+                            in_memory := TRUE);
+    CG.Load_addr_of (tmp, 0, info.alignment);
+    Expr.Compile (actExpr);
+    RedepthArray (formVal.repType, actRepType, 0);
+    RunTyme.EmitCopy (formVal.repType, info.size, overlap := FALSE,
+                      barrier := TRUE);
+    CG.Load_addr_of (tmp, 0, info.alignment);
+    RETURN CG.Pop ();
+  END PrepBarrieredCopy;
+
 (*EXPORTED*)
 PROCEDURE PrepArg (formal: Value.T; actExpr: Expr.T) =
   VAR formVal: T := formal;
@@ -593,6 +640,12 @@ PROCEDURE PrepArg (formal: Value.T; actExpr: Expr.T) =
     CASE formVal.mode OF
     | Mode.mVALUE =>
         Expr.Prep (actExpr);
+        IF Type.IsStructured (formVal.repType)
+           AND NOT OpenArrayType.Is (formVal.repType)
+           AND NOT RequiresFetch (formVal, actExpr)
+           AND Expr.CopyNeedsBarrier (actExpr) THEN
+          formVal.tempCGVal := PrepBarrieredCopy (formVal, actExpr);
+        END;
 
     | Mode.mVAR =>
         (* Pass by reference. *)
@@ -655,8 +708,22 @@ PROCEDURE PrepArg (formal: Value.T; actExpr: Expr.T) =
           IF RequiresFetch (formVal, actExpr)
              OR SetType.IsSmallSet (formVal.repType)
              OR NOT OpenArrayType.Is (formVal.repType)
-             OR actStaticSize > 0
+             OR actStaticSize >= 0 (* static, if empty *)
           THEN (* Static size. *)
+            IF Type.IsStructured (formVal.repType)
+               AND NOT RequiresFetch (formVal, actExpr)
+               AND NOT SetType.IsSmallSet (formVal.repType)
+               AND Expr.CopyNeedsBarrier (actExpr) THEN
+              IF NOT OpenArrayType.Is (formVal.repType) THEN
+                formVal.tempCGVal := PrepBarrieredCopy (formVal, actExpr);
+              ELSE
+                actRepType := Expr.RepTypeOf (actExpr);
+                Expr.Compile (actExpr);
+                RedepthArray (formVal.repType, actRepType, actStaticSize,
+                              barrier := TRUE);
+                formVal.tempCGVal := CG.Pop ();
+              END;
+            END;
           ELSE (* Must make a dynamic-sized copy in a heap-allocated temp. *)
             actRepType := Expr.RepTypeOf (actExpr);
             (* ^May be a BITS-FOR, type, but only if actExpr is a field or element. *)
@@ -954,12 +1021,15 @@ PROCEDURE CompileNCopyStructWInWord
         CG.Load_indirect (Target.Word.cg_type, 0, actSize);
       END;
     END;
-    CG.Store_int (Target.Word.cg_type, actTempVar);
-    IF Target.endian = Target.Endian.Big
-    THEN
+    IF Target.endian = Target.Endian.Big AND actSize < Target.Word.size THEN
+      (* The value is in the word's low-order actSize bits, but the struct
+         starts at the copy's first byte, which on a big-endian target holds
+         the high-order bits: left-justify it before storing.  (This came
+         after the store, with nothing on the stack to shift.) *)
       CG.Load_intt (Target.Word.size - actSize);
       CG.Shift_left (Target.Word.cg_type);
     END;
+    CG.Store_int (Target.Word.cg_type, actTempVar);
     CG.Load_addr_of (actTempVar, 0, Target.Word.align);
   END CompileNCopyStructWInWord;
 
@@ -1015,17 +1085,23 @@ PROCEDURE GenStruct
 
       CASE formVal.mode OF
       | Mode.mVALUE =>
-          <* ASSERT formVal.tempCGVal = NIL *>
-          IF RequiresFetch (formVal, actExpr)
-          THEN (* Actual is bitpacked, which implies not open array.
-                  Formal is never bitpacked, but could be open. *)
-            (* Make a byte-aligned copy of bitpacked struct,
-               and pass it by value. *)
-            CompileNCopyStructWInWord (formVal, actExpr, actRepTypeInfo.size);
-          ELSE (* No bit packing. *)
-            Expr.Compile (actExpr);
+          IF formVal.tempCGVal # NIL THEN
+            (* PrepArg made the copy, with its read barrier. *)
+            CG.Push (formVal.tempCGVal);
+            CG.Free (formVal.tempCGVal);
+            formVal.tempCGVal := NIL;
+          ELSE
+            IF RequiresFetch (formVal, actExpr)
+            THEN (* Actual is bitpacked, which implies not open array.
+                    Formal is never bitpacked, but could be open. *)
+              (* Make a byte-aligned copy of bitpacked struct,
+                 and pass it by value. *)
+              CompileNCopyStructWInWord (formVal, actExpr, actRepTypeInfo.size);
+            ELSE (* No bit packing. *)
+              Expr.Compile (actExpr);
+            END;
+            RedepthArray (formVal.repType, actRepType, 0);
           END;
-          RedepthArray (formVal.repType, actRepType, 0);
           IF formIsOpen
           THEN (* Pass address.  Copy will be made by callee prolog. *)
             CG.Pop_param (CG.Type.Addr);
@@ -1072,7 +1148,14 @@ PROCEDURE GenStruct
             CG.Pop_param (CG.Type.Addr);
 
           ELSE (* Pass by value (2.3.2).  Lo-level, pass a copy by reference. *)
-            IF RequiresFetch (formVal, actExpr)
+            IF formVal.tempCGVal # NIL THEN
+              (* PrepArg made the copy: with its read barrier, or of
+                 dynamic size in the heap. *)
+              CG.Push (formVal.tempCGVal);
+              CG.Free (formVal.tempCGVal);
+              formVal.tempCGVal := NIL;
+              CG.Pop_param (CG.Type.Addr);
+            ELSIF RequiresFetch (formVal, actExpr)
                (* ^Actual is bitpacked, which implies it is not an open array.
                   Formals are never bitpacked. *)
             THEN
@@ -1096,14 +1179,15 @@ PROCEDURE GenStruct
                 Expr.Compile (actExpr);
                 RedepthArray (formVal.repType, actRepType, 0);
                 CG.Copy (formRepTypeInfo.size, overlap := FALSE);
+                (* ^No read barrier: PrepArg copies when one is needed. *)
                 CG.Load_addr_of (actTempVar, 0, formRepTypeInfo.alignment);
                 CG.Pop_param (CG.Type.Addr);
 
               ELSE (* Formal is open array. *)
                 actStaticSize := Expr.StaticSize (actExpr);
-                IF actStaticSize > 0
+                IF actStaticSize >= 0
                 THEN (* Formal is open array.  Actual could be open, but still
-                        gives static size for the copy.  *)
+                        gives static size for the copy (none if empty). *)
                   <* ASSERT formVal.tempCGVal = NIL *>
                   Expr.Compile (actExpr);
                   RedepthArray (formVal.repType, actRepType, actStaticSize);
@@ -1120,12 +1204,14 @@ PROCEDURE GenStruct
     END;
   END GenStruct;
 
-PROCEDURE RedepthArray (formType, actType: Type.T; eltsCopySize: CARDINAL) =
+PROCEDURE RedepthArray (formType, actType: Type.T; eltsCopySize: CARDINAL;
+                        barrier := FALSE) =
 (* PRE: Address of actual is pushed on CG stack. *)
 (* Change TOS array from actType's open depth to formType's open depth, while
    preserving shape and elements.  Generate any necessary RT length checks.
    If eltsCopySize > 0, copy the elements into a new temporary with static
-   size eltsCopySize.  Otherwise, make no copy of elements. *)
+   size eltsCopySize.  Otherwise, make no copy of elements.  'barrier' asks
+   for the read barrier on the references the copy loads. *)
 
   VAR formDepth, actDepth, eltsAlign: INTEGER;
   VAR actInnerType, formInnerType, indexType, eltType: Type.T;
@@ -1150,6 +1236,22 @@ PROCEDURE RedepthArray (formType, actType: Type.T; eltsCopySize: CARDINAL) =
       CG.Push (actVal);
       IF actDepth > 0 THEN CG.Open_elt_ptr (actTypeInfo.alignment) END;
       CG.Copy (eltsCopySize, overlap := FALSE);
+      IF barrier THEN
+        CG.Load_addr_of (eltsTempVar, 0, eltsAlign);
+        IF actDepth = 0 THEN
+          RunTyme.EmitCheckLoadTracedBlock (actType);
+        ELSE
+          VAR eltPack := OpenArrayType.EltPack (actType);  n: CG.Val;
+          BEGIN
+            CG.Load_intt (eltsCopySize DIV eltPack);
+            n := CG.Pop ();
+            RunTyme.EmitCheckLoadTracedBlock
+              (OpenArrayType.NonopenEltType (actType), n,
+               eltPack DIV Target.Byte);
+            CG.Free (n);
+          END;
+        END;
+      END;
     END;
 
     IF eltsCopySize > 0 OR formDepth > actDepth THEN (* New dope needed. *)
@@ -1235,9 +1337,10 @@ PROCEDURE RedepthArray (formType, actType: Type.T; eltsCopySize: CARDINAL) =
   END RedepthArray;
 
 (*EXPORTED*)
-PROCEDURE GenCopy (type: Type.T) =
+PROCEDURE GenCopy (type: Type.T;  barrier := FALSE) =
   (* PRE: Tos is addr of a variable of type 'type'. *)
   (* POST: TOS replaced by addr of a local copy thereof. *) 
+  (* 'barrier' asks for the read barrier on the references the copy loads. *)
   VAR info: Type.Info;  copyVar: CG.Var;  id: CG.TypeUID;
   BEGIN
     EVAL Type.CheckInfo (type, info);
@@ -1248,7 +1351,7 @@ PROCEDURE GenCopy (type: Type.T) =
                                up_level := FALSE, f := CG.Never);
       CG.Load_addr_of (copyVar, 0, info.alignment);
       CG.Swap ();
-      CG.Copy (info.size, overlap := FALSE);
+      RunTyme.EmitCopy (type, info.size, overlap := FALSE, barrier := barrier);
     ELSE
       copyVar := CG.Declare_local (M3ID.NoID, info.size, info.alignment,
                                info.mem_type, id, in_memory := TRUE,

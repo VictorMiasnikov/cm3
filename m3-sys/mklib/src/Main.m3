@@ -3,109 +3,61 @@
 (* All rights reserved.                                      *)
 (* See the file COPYRIGHT for a full description.            *)
 
+(* Major versions:
+ * 1 Write only a static .lib, that was used.
+ * 2 Write static .lib that was only deleted, and .def that was used.
+     i.e. Use Visual C++ link /lib to produce static lib,
+     and .def file for dynamic linking. lib.exe is thin wrapper over link /lib.
+     (see also dumpbin, editbin, also such thin wrappers, see link /help for all modes, not link /?.
+     link /? is help for usual link mode aka link /link)
+ * 3 Write zero-sized static .lib that was only deleted, and .def that was used.
+ * Historical quake demanded the file existed before deleting it.
+ * This is compatible.
+ * Future: Stop producing any .lib, and/or move .def file writing to cm3.
+ *)
 UNSAFE MODULE Main;
 
-IMPORT Process, IO, Rd, Wr, FileRd, FileWr, Thread, OSError, TextRefTbl;
-IMPORT Convert, CoffTime, File, FS, Text, Word, TextWr, TextSeq;
-IMPORT Fmt, Time, IntArraySort, RegularFile, Params, Pathname;
-IMPORT ASCII, Ctypes, TextLiteral, WinNT;
+IMPORT Process, IO, Rd, Wr, FileRd, FileWr, Thread, OSError, TextTextTbl;
+IMPORT File, FS, Text, Word, TextSeq, TextExtras;
+IMPORT Fmt, RegularFile, Params, Pathname;
+IMPORT Ctypes, WinNT;
 
 TYPE
   UINT8 = Ctypes.unsigned_char;
   UINT32 = Ctypes.unsigned_int;
 
 CONST
-  (* TODO keep everything in memory *)
-  MaxKeeper    = TextLiteral.MaxBytes;  (* max file size we'll hold in memory *)
-  MaxTotalKeep = MaxKeeper;             (* max total file space we'll hold in memory *)
-  ArchiveMagic = "!<arch>\n";
-  EndHeader    = "`\n";
-  PadChar      = '\n';
-
-  (* TODO Remove these when m3core updated *)
   IMAGE_FILE_MACHINE_I386      = 16_014c;
-  IMAGE_FILE_MACHINE_R3000     = 16_0162;
-  IMAGE_FILE_MACHINE_R4000     = 16_0166;
-  IMAGE_FILE_MACHINE_R10000    = 16_0168;
-  IMAGE_FILE_MACHINE_WCEMIPSV2 = 16_0169;
-  IMAGE_FILE_MACHINE_ALPHA     = 16_0184;
-  IMAGE_FILE_MACHINE_SH3       = 16_01a2;
-  IMAGE_FILE_MACHINE_SH3DSP    = 16_01a3;
-  IMAGE_FILE_MACHINE_SH3E      = 16_01a4;
-  IMAGE_FILE_MACHINE_SH4       = 16_01a6;
-  IMAGE_FILE_MACHINE_SH5       = 16_01a8;
-  IMAGE_FILE_MACHINE_ARM       = 16_01c0;
-  IMAGE_FILE_MACHINE_THUMB     = 16_01c2;
-  IMAGE_FILE_MACHINE_ARMNT     = 16_01c4; (* ARM Thumb-2 Little-Endian *)
-  IMAGE_FILE_MACHINE_AM33      = 16_01d3;
-  IMAGE_FILE_MACHINE_POWERPC   = 16_01F0;
-  IMAGE_FILE_MACHINE_POWERPCFP = 16_01f1;
-  IMAGE_FILE_MACHINE_IA64      = 16_0200;
-  IMAGE_FILE_MACHINE_MIPS16    = 16_0266;
-  IMAGE_FILE_MACHINE_ALPHA64   = 16_0284;
-  IMAGE_FILE_MACHINE_MIPSFPU   = 16_0366;
-  IMAGE_FILE_MACHINE_MIPSFPU16 = 16_0466;
-  IMAGE_FILE_MACHINE_TRICORE   = 16_0520;
-  IMAGE_FILE_MACHINE_CEF       = 16_0CEF;
-  IMAGE_FILE_MACHINE_EBC       = 16_0EBC;
+  IMAGE_FILE_MACHINE_ARMNT     = 16_01c4;
   IMAGE_FILE_MACHINE_AMD64     = 16_8664;
-  IMAGE_FILE_MACHINE_M32R      = 16_9041;
   IMAGE_FILE_MACHINE_ARM64     = 16_AA64;
-  IMAGE_FILE_MACHINE_CEE       = 16_C0EE;
-
-(* File header format. *)
 
 TYPE
-
-  Header = WinNT.IMAGE_ARCHIVE_MEMBER_HEADER;
-
   FileDesc = REF RECORD
     next     : FileDesc := NIL;
     name     : TEXT     := NIL;   (* full file name *)
-    tag      : TEXT     := NIL;   (* short name that fits in a header *)
-    size     : INTEGER  := 0;
-    time     : Time.T   := 0.0d0;
-    contents : FileBuf  := NIL;
-    index    : INTEGER  := 0;     (* ordinal index of file in the global list *)
-    offset   : INTEGER  := 0;     (* final offset of the file in the lib *)
   END;
 
   FileBuf = REF ARRAY OF File.Byte;
-
-TYPE
-  ExportDesc = REF RECORD
-    next   : ExportDesc;
-    symbol : TEXT;
-    file   : FileDesc;
-    export := FALSE; (* Put in .def file or not, or only static lib. *)
-  END;
 
 VAR
   trimUnderscore := FALSE;
   Machine := 0;
   lib_wr      : Wr.T       := NIL;
+  def_wr      : Wr.T       := NIL;
   lib_name    : TEXT       := NIL;
-  lib_time    : Time.T     := 0.0d0;
   def_name    : TEXT       := NIL;
-  keep_size   : CARDINAL   := 0;
-  n_files     : CARDINAL   := 0;
   files       : FileDesc   := NIL;
-  n_exports   : CARDINAL   := 0;
-  exports     : ExportDesc := NIL;
-  export_vec  : REF ARRAY OF ExportDesc := NIL;
-  export_map  : REF ARRAY OF INTEGER := NIL;
-  export_len  : CARDINAL    := 0;
-  export_tbl  : TextRefTbl.T := NIL;
-  long_nms    : TextWr.T   := NIL;
+  export_tbl := NEW (TextTextTbl.Default).init ();
   verbose := FALSE;
   cleanSymbols := TRUE;
   ignoreTexts : TextSeq.T := NIL;
 
 PROCEDURE IsFloatingPointConstant(sym: TEXT; len: INTEGER): BOOLEAN =
 BEGIN
-    RETURN (len = 4 AND Match (sym, 0, "_xmm"))
-        OR (len = 5 AND (Match (sym, 0, "_real") OR Match (sym, 0, "__xmm")))
-        OR (len = 6 AND (Match (sym, 0, "__real") OR Match (sym, 0, "__mask")));
+    RETURN (len >= 4 AND Match (sym, 0, "_xmm"))
+        OR (len >= 5 AND (Match (sym, 0, "_real") OR Match (sym, 0, "__xmm")))
+        OR (len >= 6 AND (Match (sym, 0, "__real") OR Match (sym, 0, "__mask")));
 END IsFloatingPointConstant;
 
 PROCEDURE HandleArchitecture(machine: INTEGER): BOOLEAN =
@@ -117,41 +69,12 @@ BEGIN
 
     Machine := machine;
 
-    (* x86 is presumed to be the only wierd one *)
     trimUnderscore := machine = WinNT.IMAGE_FILE_MACHINE_I386;
 
     RETURN machine = IMAGE_FILE_MACHINE_I386
-      OR machine = IMAGE_FILE_MACHINE_ARM
       OR machine = IMAGE_FILE_MACHINE_ARM64
       OR machine = IMAGE_FILE_MACHINE_ARMNT
-      OR machine = IMAGE_FILE_MACHINE_AMD64
-
-      (* The rest are historical/hypothetical. *)
-
-      OR machine = IMAGE_FILE_MACHINE_R3000
-      OR machine = IMAGE_FILE_MACHINE_R4000
-      OR machine = IMAGE_FILE_MACHINE_R10000
-      OR machine = IMAGE_FILE_MACHINE_WCEMIPSV2
-      OR machine = IMAGE_FILE_MACHINE_ALPHA
-      OR machine = IMAGE_FILE_MACHINE_SH3
-      OR machine = IMAGE_FILE_MACHINE_SH3DSP
-      OR machine = IMAGE_FILE_MACHINE_SH3E
-      OR machine = IMAGE_FILE_MACHINE_SH4
-      OR machine = IMAGE_FILE_MACHINE_SH5
-      OR machine = IMAGE_FILE_MACHINE_THUMB
-      OR machine = IMAGE_FILE_MACHINE_AM33
-      OR machine = IMAGE_FILE_MACHINE_POWERPC
-      OR machine = IMAGE_FILE_MACHINE_POWERPCFP
-      OR machine = IMAGE_FILE_MACHINE_IA64
-      OR machine = IMAGE_FILE_MACHINE_MIPS16
-      OR machine = IMAGE_FILE_MACHINE_ALPHA64
-      OR machine = IMAGE_FILE_MACHINE_MIPSFPU
-      OR machine = IMAGE_FILE_MACHINE_MIPSFPU16
-      OR machine = IMAGE_FILE_MACHINE_TRICORE
-      OR machine = IMAGE_FILE_MACHINE_CEF
-      OR machine = IMAGE_FILE_MACHINE_EBC
-      OR machine = IMAGE_FILE_MACHINE_M32R
-      OR machine = IMAGE_FILE_MACHINE_CEE;
+      OR machine = IMAGE_FILE_MACHINE_AMD64;
 
 END HandleArchitecture;
 
@@ -159,9 +82,10 @@ PROCEDURE DoIt () =
   BEGIN
     ParseCommandLine ();
     CheckLibName ();
-    ScanFiles ();
+    OpenDef ();
     WriteLib ();
-    WriteDef ();
+    ScanFiles ();
+    CloseDef ();
   END DoIt;
 
 (*------------------------------------------------------- command line ---*)
@@ -184,28 +108,28 @@ PROCEDURE ProcessArg (arg: TEXT) =
       END;
       ReadCommandFile (arg);
     ELSIF (ch = '-') THEN
-      IF TextExtras_CIEqual (Text.Sub (arg, 0, 5), "-out:") THEN
+      IF TextExtras.CIEqual (Text.Sub (arg, 0, 5), "-out:") THEN
         IF (lib_name # NIL) THEN
           Die ("multiple library names specified: \"", lib_name, "\" and \"",
                 Text.Sub (arg, 5), "\".");
         END;
         lib_name := Text.Sub (arg, 5);
         IF Text.Length (lib_name) <= 0 THEN
-          Die ("missing library name: -out:<lib>");
+          Die ("missing output name: -out:<def>");
         END;
-      ELSIF TextExtras_CIEqual (Text.Sub (arg, 0, 5), "-ign:") THEN
+      ELSIF TextExtras.CIEqual (Text.Sub (arg, 0, 5), "-ign:") THEN
         WITH ignText = Text.Sub (arg, 5) DO
           IF ignoreTexts = NIL THEN
             ignoreTexts := NEW(TextSeq.T).init();
           END;
           ignoreTexts.addhi(ignText);
         END;
-      ELSIF TextExtras_CIEqual (arg, "-v") THEN
+      ELSIF TextExtras.CIEqual (arg, "-v") THEN
         verbose := TRUE;
-      ELSIF TextExtras_CIEqual (arg, "-h") OR TextExtras_CIEqual (arg, "-help") THEN
+      ELSIF TextExtras.CIEqual (arg, "-h") OR TextExtras.CIEqual (arg, "-help") THEN
         Usage();
         Process.Exit(0);
-      ELSIF TextExtras_CIEqual (arg, "-noclean") THEN
+      ELSIF TextExtras.CIEqual (arg, "-noclean") THEN
         cleanSymbols := FALSE;
       ELSE
         Die ("unrecognized option: \"", arg, "\"");
@@ -213,13 +137,12 @@ PROCEDURE ProcessArg (arg: TEXT) =
     ELSE
       (* add a file to the list! *)
       files := NEW (FileDesc, next := files, name := arg);
-      INC (n_files);
     END;
   END ProcessArg;
 
 PROCEDURE Usage() =
   BEGIN
-    M("usage: mklib [-v] [-noclean] [-ign:<text>]* -out:<libname>", 
+    M("usage: mklib [-v] [-noclean] [-ign:<text>]* -out:<libname>",
       " <files...>");
     M("  or");
     M("       mklib @<cmdfile>");
@@ -276,21 +199,19 @@ PROCEDURE CheckLibName () =
   VAR ext: TEXT;
   BEGIN
     IF (lib_name = NIL) THEN
-      Die ("usage: mklib -out:<libname>  <files...>");
+      Die ("usage: mklib -out:<defname>  <files...>");
     END;
     ext := Pathname.Last (lib_name);
     IF (ext = NIL) OR Text.Length (ext) = 0 THEN
-      Die ("didn't specify an output file: \"", lib_name, "\".");
+      Die ("did not specify an output file: \"", lib_name, "\".");
     END;
     ext := Pathname.LastExt (ext);
     IF (ext = NIL) OR Text.Length (ext) = 0 THEN
-      (* add on a ".LIB" extension *)
+      (* add .lib and .def *)
       def_name := Pathname.Join (NIL, lib_name, "def");
       lib_name := Pathname.Join (NIL, lib_name, "lib");
-    ELSIF TextExtras_CIEqual (ext, "lib") OR TextExtras_CIEqual (ext, "a") THEN
+    ELSIF TextExtras.CIEqual (ext, "lib") OR TextExtras.CIEqual (ext, "a") OR TextExtras.CIEqual (ext, "def") THEN
       def_name := Pathname.ReplaceExt (lib_name, "def");
-    ELSIF TextExtras_CIEqual (ext, "def") THEN
-      def_name := lib_name;
       lib_name := Pathname.ReplaceExt (lib_name, "lib");
     ELSE
       Die ("unrecognized output file extension: \".", ext, "\"");
@@ -309,19 +230,19 @@ PROCEDURE ScanFiles () =
   END ScanFiles;
 
 PROCEDURE ScanFile (f: FileDesc) =
-  VAR file: File.T;  stat: File.Status;  len: INTEGER;  hdr: Header;
+  VAR file: File.T; stat: File.Status; contents : FileBuf := NIL;
+      stat_size := 0; read_size := 0;
   BEGIN
     TRY
       file   := FS.OpenFileReadonly (f.name);
       stat   := file.status ();
-      f.time := stat.modificationTime;
-      f.size := VAL(stat.size, INTEGER);
+      stat_size := VAL(stat.size, INTEGER);
       IF (stat.type # RegularFile.FileType) THEN
         Die ("\"", f.name, "\" is not a regular file.");
       END;
-      f.contents := NEW (FileBuf, f.size);
-      len := file.read (f.contents^);
-      IF (len # NUMBER (f.contents^)) THEN
+      contents := NEW (FileBuf, stat_size);
+      read_size := file.read (contents^);
+      IF (read_size # stat_size) THEN
         Die ("unexpected EOF while reading \"", f.name, "\".");
       END;
       file.close ();
@@ -329,31 +250,12 @@ PROCEDURE ScanFile (f: FileDesc) =
     | OSError.E => Die ("unable to read file \"", f.name, "\".");
     END;
 
-    (* make sure the name fits... *)
-    IF Text.Length (f.name) + 1 <= NUMBER (hdr.Name) THEN
-      f.tag := f.name & "/";
-    ELSE
-      IF (long_nms = NIL) THEN long_nms := TextWr.New (); END;
-      VAR offs := Wr.Index (long_nms); <*FATAL Wr.Failure, Thread.Alerted*> BEGIN
-        Wr.PutText (long_nms, f.name);
-        Wr.PutChar (long_nms, '\000');
-        f.tag := "/" & Fmt.Int (offs);
-      END;
-    END;
-
-    ScanExports (f);
-
-    (* should we keep the in-memory copy of the file? *)
-    IF (f.size > MaxKeeper) OR (keep_size > MaxTotalKeep) THEN
-      f.contents := NIL;
-    ELSE
-      INC (keep_size, f.size);
-    END;
+    ScanExports (f, contents);
   END ScanFile;
 
 (*----------------------------------------------- Windows Object Files ---*)
 
-CONST (* we don't handle this stuff! *)
+CONST (* We do not handle these. *)
   BadObjFlags = WinNT.IMAGE_FILE_RELOCS_STRIPPED
               + WinNT.IMAGE_FILE_EXECUTABLE_IMAGE
               + WinNT.IMAGE_FILE_16BIT_MACHINE
@@ -371,12 +273,12 @@ TYPE
     stringtab : ADDRESS;
   END;
 
-PROCEDURE ScanExports (f: FileDesc) =
+PROCEDURE ScanExports (f: FileDesc; contents: FileBuf) =
   VAR o: ObjFile;  sym: WinNT.PIMAGE_SYMBOL;
   BEGIN
     o.file  := f;
-    o.base  := ADR (f.contents[0]);           (* pin the contents so the collector*)
-    o.limit := o.base + ADRSIZE (f.contents^);(* doesn't start moving them around *)
+    o.base  := ADR (contents[0]);            (* pin the contents so the collector*)
+    o.limit := o.base + ADRSIZE (contents^); (* doesn't start moving them around *)
     o.hdr   := o.base;
 
     IF HandleArchitecture(o.hdr.Machine) = FALSE THEN
@@ -430,24 +332,20 @@ PROCEDURE ScanExports (f: FileDesc) =
   END ScanExports;
 
 PROCEDURE AddExport (sym: TEXT;  f: FileDesc; export: BOOLEAN) =
-  VAR ref: REFANY; f2: FileDesc;
+  VAR file2_name: TEXT := NIL;
   BEGIN
-    IF NOT IsKeeper(CleanName(sym)) THEN
+    IF NOT export OR NOT IsKeeper(CleanName(sym)) THEN
       (* IO.Put("AddExport skipping:" & sym & "\n"); *)
       RETURN;
     END;
-    IF (export_tbl = NIL) THEN
-      export_tbl := NEW (TextRefTbl.Default).init ();
-    END;
-    IF export_tbl.get (sym, ref) THEN
-      f2 := ref;
+    IF export_tbl.get (sym, file2_name) THEN
       Warn ("symbol \"", sym, "\" is exported twice:" & Wr.EOL,
-              "  " & f2.name & "  (using this instance)" & Wr.EOL,
+              "  " & file2_name & "  (using this instance)" & Wr.EOL,
               "  " & f.name  & "  (ignoring this instance)");
     ELSE
       IF ignoreTexts # NIL THEN
         FOR i := 0 TO ignoreTexts.size() - 1 DO
-          WITH t = ignoreTexts.get(i) DO 
+          WITH t = ignoreTexts.get(i) DO
             (* ignore the symbol if it starts with one of the ignore texts *)
             IF Text.Equal(t, Text.Sub(sym, 0, Text.Length(t))) THEN
               RETURN;
@@ -456,10 +354,8 @@ PROCEDURE AddExport (sym: TEXT;  f: FileDesc; export: BOOLEAN) =
         END;
       END;
       (* a new symbol *)
-      EVAL export_tbl.put (sym, f);
-      exports := NEW (ExportDesc, next := exports, symbol := sym, file := f, export := export);
-      INC (n_exports);
-      INC (export_len, Text.Length (sym) + 1);
+      EVAL export_tbl.put (sym, f.name);
+      WriteDef (sym);
     END;
   END AddExport;
 
@@ -504,32 +400,15 @@ PROCEDURE GetSymbolName (READONLY o: ObjFile;  sym: WinNT.PIMAGE_SYMBOL): TEXT =
   END GetSymbolName;
 
 (*--------------------------------------------------------- LIB writer ---*)
+(* A zero length file is enough for compatibility with old build code. *)
 
 PROCEDURE WriteLib () =
   BEGIN
-    AssignFileOffsets ();
-    SortExports ();
-
     (* open the output file *)
     TRY
       lib_wr := FileWr.Open (lib_name);
     EXCEPT OSError.E =>
       Die ("unable to open \"", lib_name, "\" for writing.");
-    END;
-    lib_time := Time.Now ();
-
-    (* write the archive... *)
-    TRY
-      Wr.PutText (lib_wr, ArchiveMagic);
-      DumpExports1 ();
-      DumpExports2 ();
-      DumpLongNames ();
-      DumpFiles ();
-    EXCEPT
-    | Wr.Failure =>
-        Die ("I/O failure while writing \"", lib_name, "\".");
-    | Thread.Alerted =>
-        Die ("interrupted while writing \"", lib_name, "\".");
     END;
 
     TRY
@@ -539,277 +418,57 @@ PROCEDURE WriteLib () =
     END;
   END WriteLib;
 
-PROCEDURE AssignFileOffsets () =
-  CONST Hdr = BYTESIZE (Header);
-  VAR f := files;  offs := 0;  index := 1;
-  BEGIN
-    INC (offs, Text.Length (ArchiveMagic));
-
-    IF (n_exports > 0) THEN
-      (* export table 1 *)
-      INC (offs, Hdr + 4 * (n_exports + 1) + export_len);
-      IF (offs MOD 2 # 0) THEN INC (offs); END;
-    END;
-
-    IF (n_exports > 0) THEN
-      (* export table 2 *)
-      INC (offs, Hdr + 4 * (n_files + 2) + 2 * n_exports + export_len);
-      IF (offs MOD 2 # 0) THEN INC (offs); END;
-    END;
-
-    IF (long_nms # NIL) THEN
-      (* long filename table *)
-      INC (offs, Hdr + Wr.Index (long_nms));
-      IF (offs MOD 2 # 0) THEN INC (offs); END;
-    END;
-
-    (* record the final offset for each "real" file *)
-    WHILE (f # NIL) DO
-      f.index  := index;  INC (index);
-      f.offset := offs;   INC (offs, Hdr + f.size);
-      IF (offs MOD 2 # 0) THEN INC (offs); END;
-      f := f.next;
-    END;
-  END AssignFileOffsets;
-
-PROCEDURE SortExports () =
-  VAR e := exports;
-  BEGIN
-    IF (e = NIL) THEN RETURN; END;
-    export_vec := NEW (REF ARRAY OF ExportDesc, n_exports);
-    export_map := NEW (REF ARRAY OF INTEGER, n_exports);
-    FOR i := 0 TO n_exports-1 DO
-      export_vec[i] := e;  e := e.next;
-      export_map[i] := i;
-    END;
-    IntArraySort.Sort (export_map^, CmpExport);
-  END SortExports;
-
-PROCEDURE CmpExport (a, b: INTEGER): [-1..+1] =
-  BEGIN
-    RETURN Text.Compare (export_vec [a].symbol, export_vec[b].symbol);
-  END CmpExport;
-
-PROCEDURE DumpExports1 ()
-  RAISES {Wr.Failure, Thread.Alerted} =
-  VAR len, odd: INTEGER;  e: ExportDesc;
-  BEGIN
-    IF (n_exports <= 0) THEN RETURN; END;
-    len := 4 * (n_exports + 1) + export_len;
-    odd := export_len MOD 2;
-    WriteHeader ("/", "0", lib_time, len);
-    WriteBE4 (n_exports);
-    FOR i := 0 TO n_exports-1 DO
-      e := export_vec [export_map [i]];
-      WriteBE4 (e.file.offset);
-    END;
-    FOR i := 0 TO n_exports-1 DO
-      e := export_vec [export_map [i]];
-      Wr.PutText (lib_wr, e.symbol);
-      Wr.PutChar (lib_wr, '\000');
-    END;
-    IF (odd # 0) THEN Wr.PutChar (lib_wr, PadChar); END;
-  END DumpExports1;
-
-PROCEDURE WriteBE4 (n: INTEGER)
-  RAISES {Wr.Failure, Thread.Alerted} =
-  (* write the little-endian 4-byte value 'n' *)
-  BEGIN
-    Wr.PutChar (lib_wr, VAL (Word.And (Word.RightShift (n, 24), 16_ff), CHAR));
-    Wr.PutChar (lib_wr, VAL (Word.And (Word.RightShift (n, 16), 16_ff), CHAR));
-    Wr.PutChar (lib_wr, VAL (Word.And (Word.RightShift (n, 8), 16_ff), CHAR));
-    Wr.PutChar (lib_wr, VAL (Word.And (n, 16_ff), CHAR));
-  END WriteBE4;
-
-PROCEDURE DumpExports2 ()
-  RAISES {Wr.Failure, Thread.Alerted} =
-  VAR len, odd: INTEGER;  e: ExportDesc;  f := files;
-  BEGIN
-    IF (n_exports <= 0) THEN RETURN; END;
-    len := 4 * (n_files + 2) + 2 * (n_exports) + export_len;
-    odd := export_len MOD 2;
-    WriteHeader ("/", "0", lib_time, len);
-    WriteLE4 (n_files);
-    FOR i := 0 TO n_files-1 DO
-      WriteLE4 (f.offset);
-      f := f.next;
-    END;
-    WriteLE4 (n_exports);
-    FOR i := 0 TO n_exports-1 DO
-      e := export_vec [export_map [i]];
-      WriteLE2 (e.file.index);
-    END;
-    FOR i := 0 TO n_exports-1 DO
-      e := export_vec [export_map [i]];
-      Wr.PutText (lib_wr, e.symbol);
-      Wr.PutChar (lib_wr, '\000');
-    END;
-    IF (odd # 0) THEN Wr.PutChar (lib_wr, PadChar); END;
-  END DumpExports2;
-
-PROCEDURE WriteLE4 (n: INTEGER)
-  RAISES {Wr.Failure, Thread.Alerted} =
-  (* write the little-endian 4-byte value 'n' *)
-  BEGIN
-    Wr.PutChar (lib_wr, VAL (Word.And (n, 16_ff), CHAR));
-    Wr.PutChar (lib_wr, VAL (Word.And (Word.RightShift (n, 8), 16_ff), CHAR));
-    Wr.PutChar (lib_wr, VAL (Word.And (Word.RightShift (n, 16), 16_ff), CHAR));
-    Wr.PutChar (lib_wr, VAL (Word.And (Word.RightShift (n, 24), 16_ff), CHAR));
-  END WriteLE4;
-
-PROCEDURE WriteLE2 (n: INTEGER)
-  RAISES {Wr.Failure, Thread.Alerted} =
-  (* write the little-endian 2-byte value 'n' *)
-  BEGIN
-    Wr.PutChar (lib_wr, VAL (Word.And (n, 16_ff), CHAR));
-    Wr.PutChar (lib_wr, VAL (Word.And (Word.RightShift (n, 8), 16_ff), CHAR));
-  END WriteLE2;
-
-PROCEDURE DumpLongNames ()
-  RAISES {Wr.Failure, Thread.Alerted} =
-  VAR len, odd: INTEGER;
-  BEGIN
-    IF (long_nms = NIL) THEN RETURN; END;
-    len := Wr.Index (long_nms);
-    odd := len MOD 2;
-    WriteHeader ("//", "0", lib_time, len);
-    Wr.PutText (lib_wr, TextWr.ToText (long_nms));
-    IF (odd # 0) THEN Wr.PutChar (lib_wr, PadChar); END;
-  END DumpLongNames;
-
-PROCEDURE DumpFiles ()
-  RAISES {Wr.Failure, Thread.Alerted} =
-  (* dump the "real" files *)
-  VAR f := files;
-  BEGIN
-    WHILE (f # NIL) DO
-      DumpFile (f);
-      f := f.next;
-    END;
-  END DumpFiles;
-
-PROCEDURE DumpFile (f: FileDesc)
-  RAISES {Wr.Failure, Thread.Alerted} =
-  VAR ptr: UNTRACED REF ARRAY [0..MaxKeeper+1] OF CHAR;
-  BEGIN
-    <*ASSERT BYTESIZE (File.Byte) = BYTESIZE (CHAR) *>
-    WriteHeader (f.tag, "100666", f.time, f.size);
-    IF (f.contents # NIL) THEN
-      ptr := ADR (f.contents [0]);
-      Wr.PutString (lib_wr, SUBARRAY (ptr^, 0, f.size));
-    ELSE
-      CopyFile (f);
-    END;
-    IF (f.size MOD 2 # 0) THEN
-      Wr.PutChar (lib_wr, PadChar);
-    END;
-  END DumpFile;
-
-PROCEDURE CopyFile (f: FileDesc)
-  RAISES {Wr.Failure, Thread.Alerted} =
-  VAR
-    rd  := OpenRd (f.name);
-    sz  : CARDINAL := 0;
-    len : CARDINAL;
-    buf : ARRAY [0..1024 * 8 - 1] OF CHAR;
-  BEGIN
-    TRY
-      LOOP
-        len := Rd.GetSub (rd, buf);  INC (sz, len);
-        IF (len <= 0) THEN EXIT; END;
-        Wr.PutString (lib_wr, SUBARRAY (buf, 0, len));
-      END;
-    EXCEPT Rd.Failure =>
-      Die ("I/O failure while reading \"", f.name, "\".");
-    END;
-    IF (sz # f.size) THEN
-      Die ("file \"", f.name, "\" changed size while building!");
-    END;
-  END CopyFile;
-
-PROCEDURE WriteHeader (nm: TEXT;  mode: TEXT;  time: Time.T;  size: INTEGER)
-  RAISES {Wr.Failure, Thread.Alerted} =
-  TYPE HdrChars = ARRAY [0..BYTESIZE(Header)-1] OF CHAR;
-  VAR hdr: Header;
-  BEGIN
-    StuffT (hdr.Name,      nm);
-    StuffI (hdr.Date,      ROUND (time - CoffTime.EpochAdjust));
-    StuffT (hdr.UserID,    "");
-    StuffT (hdr.GroupID,   "");
-    StuffT (hdr.Mode,      mode);
-    StuffI (hdr.Size,      size);
-    StuffT (hdr.EndHeader, EndHeader);
-
-    Wr.PutString (lib_wr, LOOPHOLE (hdr, HdrChars));
-  END WriteHeader;
-
-PROCEDURE StuffI (VAR b: ARRAY OF UINT8;  n: INTEGER) =
-  <*FATAL Convert.Failed*>
-  VAR
-    buf : ARRAY [0..BITSIZE(INTEGER)] OF CHAR;
-    len := Convert.FromInt (buf, n);
-  BEGIN
-    FOR i := 0 TO MIN (len - 1, LAST (b)) DO
-      b[i] := ORD (buf[i]);
-    END;
-    FOR i := len TO LAST (b) DO
-      b[i] := ORD (' ');
-    END;
-  END StuffI;
-
-PROCEDURE StuffT (VAR b: ARRAY OF UINT8;  txt: TEXT) =
-  VAR len := Text.Length (txt);
-  BEGIN
-    FOR i := 0 TO MIN (len - 1, LAST (b)) DO
-      b[i] := ORD (Text.GetChar (txt, i));
-    END;
-    FOR i := len TO LAST (b) DO
-      b[i] := ORD (' ');
-    END;
-  END StuffT;
-
 (*--------------------------------------------------------- DEF writer ---*)
 
-PROCEDURE WriteDef () =
-  VAR def_wr: Wr.T;  e: ExportDesc;  sym: TEXT;
+PROCEDURE OpenDef () =
   BEGIN
-    (* open the output file *)
+    (* open output file and write prefix *)
     TRY
       def_wr := FileWr.Open (def_name);
     EXCEPT OSError.E =>
       Die ("unable to open \"", def_name, "\" for writing.");
     END;
-
-    (* write the file... *)
     TRY
       Wr.PutText (def_wr, "LIBRARY ");
       Wr.PutText (def_wr, Pathname.LastBase (def_name));
       Wr.PutText (def_wr, Wr.EOL);
       Wr.PutText (def_wr, "EXPORTS");
       Wr.PutText (def_wr, Wr.EOL);
-      FOR i := 0 TO n_exports-1 DO
-        e := export_vec [export_map [i]];
-        sym := CleanName (e.symbol);
-        <* ASSERT IsKeeper (sym) *> (* should already be checked *)
-        IF IsKeeper (sym) AND e.export THEN
-          Wr.PutText (def_wr, "  ");
-          Wr.PutText (def_wr, sym);
-          Wr.PutText (def_wr, Wr.EOL);
-        END;
-      END;
     EXCEPT
-    | Wr.Failure =>
-        Die ("I/O failure while writing \"", def_name, "\".");
-    | Thread.Alerted =>
-        Die ("interrupted while writing \"", def_name, "\".");
+      Wr.Failure =>
+          Die ("I/O failure while writing \"", def_name, "\".");
+      | Thread.Alerted =>
+          Die ("interrupted while writing \"", def_name, "\".");
     END;
+  END OpenDef;
 
+PROCEDURE WriteDef (sym: TEXT) =
+  BEGIN
+    (* write the symbol *)
+    sym := CleanName (sym);
+    <* ASSERT IsKeeper (sym) *> (* should already be checked *)
+    IF IsKeeper (sym) THEN
+      TRY
+        Wr.PutText (def_wr, "  ");
+        Wr.PutText (def_wr, sym);
+        Wr.PutText (def_wr, Wr.EOL);
+      EXCEPT
+      Wr.Failure =>
+          Die ("I/O failure while writing \"", def_name, "\".");
+      | Thread.Alerted =>
+          Die ("interrupted while writing \"", def_name, "\".");
+      END;
+    END;
+  END WriteDef;
+
+PROCEDURE CloseDef () =
+  BEGIN
     TRY
       Wr.Close (def_wr);
     EXCEPT Wr.Failure, Thread.Alerted =>
       Die ("mklib.WriteDef unable to close \"", def_name, "\".");
     END;
-  END WriteDef;
+  END CloseDef;
 
 PROCEDURE CleanName (sym: TEXT): TEXT =
   VAR
@@ -833,7 +492,9 @@ PROCEDURE IsKeeper (sym: TEXT): BOOLEAN =
     "_ftol2_sse",
     "_vfprintf_l",
     "__ftol2_sse",
-    "__vfprintf_l"
+    "__vfprintf_l",
+    "_Avx2WmemEnabledWeakValue",
+    "__Avx2WmemEnabledWeakValue"
     };
   VAR len := Text.Length (sym);
   BEGIN
@@ -933,37 +594,14 @@ PROCEDURE Die (a, b, c, d, e: TEXT := NIL) =
     IF (d # NIL) THEN IO.Put (d); END;
     IF (e # NIL) THEN IO.Put (e); END;
     IO.Put (Wr.EOL);
-    IF (lib_wr # NIL) THEN
-      (* try to clean up by blowing away the bad output *)
-      TRY Wr.Close (lib_wr); EXCEPT Wr.Failure, Thread.Alerted => END;
-      TRY FS.DeleteFile (lib_name); EXCEPT OSError.E => END;
-      lib_wr := NIL;
+    IF (def_wr # NIL) THEN
+      (* delete partial output *)
+      TRY Wr.Close (def_wr); EXCEPT Wr.Failure, Thread.Alerted => END;
+      TRY FS.DeleteFile (def_name); EXCEPT OSError.E => END;
+      def_wr := NIL;
     END;
     Process.Exit (1);
   END Die;
-
-(*--------------------------------------------------------------------------*)
-
-PROCEDURE TextExtras_CIEqual(t, u: Text.T): BOOLEAN RAISES {} =
-  VAR
-    lt: CARDINAL := Text.Length(t);
-    lu: CARDINAL := Text.Length(u);
-    i: CARDINAL := 0;
-  BEGIN
-    IF lt = lu THEN
-      IF Text.Equal(t, u) THEN
-        RETURN TRUE;
-      END;
-      WHILE i<lt DO
-        IF ASCII.Upper[Text.GetChar (t, i)] # ASCII.Upper[Text.GetChar (u, i)] THEN
-          RETURN FALSE
-        ELSE INC(i)
-        END;
-      END;
-      RETURN TRUE;
-    ELSE RETURN FALSE
-    END;
-  END TextExtras_CIEqual;
 
 (*--------------------------------------------------------------------------*)
 

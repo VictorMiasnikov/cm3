@@ -123,7 +123,8 @@ PROCEDURE Declare_formal (n: Name;  t: TypeUID; <*UNUSED*>typename := M3ID.NoID)
 PROCEDURE Declare_raises (n: Name);
 
 PROCEDURE Declare_object (t, super: TypeUID;  brand: TEXT;  traced: BOOLEAN;
-                 n_fields, n_methods, n_overrides: INTEGER;  field_size: Size);
+                 n_fields, n_methods, n_overrides: INTEGER;  field_size: Size;
+                 field_offset, method_offset : INTEGER);
 PROCEDURE Declare_method (n: Name;  signature: TypeUID;  dfault: M3.Expr);
 PROCEDURE Declare_override (n: Name;  dfault: M3.Expr);
 PROCEDURE Declare_opaque (t, super: TypeUID);
@@ -321,7 +322,8 @@ PROCEDURE Import_procedure (n: Name;  n_params: INTEGER;  ret_type: Type;
                             cc: CallingConvention;
                             VAR(*OUT*) new: BOOLEAN;
                             return_typeid: TypeUID := 0;
-                            return_typename := M3ID.NoID): Proc;
+                            return_typename := M3ID.NoID;
+                            external := FALSE): Proc;
 (* declare and import the external procedure with name 'n' and 'n_params'
    formal parameters.  It must be a top-level (=0) procedure that returns
    values of type 'ret_type'.  'cc' is the convention specified
@@ -607,6 +609,16 @@ PROCEDURE Check_eq (t: IType;  code: RuntimeError);
 PROCEDURE Check_byte_aligned ();
 (* IF unaligned(s0.A) THEN abort(RuntimeError.UnalignedAddress); *)
 
+PROCEDURE Split_bit_address (VAR static_bits: INTEGER;
+                             VAR base_align: Alignment): BOOLEAN;
+(* s0.A may be a bit address, e.g. of a packed field or element.  If it can
+   be unaligned, make s0.A its base (without its static offset and dynamic
+   bits), set static_bits to the static offset and base_align to the base's
+   alignment and, when s0.A has dynamic bits, push them (s0.I) above the base
+   and return TRUE.  Otherwise do what Check_byte_aligned does, set
+   static_bits to 0 and base_align to s0.A's alignment, and return FALSE.
+   The address s0.A was is the base + static_bits (+ s0.I) bits. *)
+
 (*---------------------------------------------------- address arithmetic ---*)
 
 PROCEDURE Add_offset (i: INTEGER);
@@ -616,9 +628,16 @@ PROCEDURE Index_bytes (size: INTEGER);
 (* s1.A := s1.A + s0.I * size ; pop.  size is in bits, but must be a multiple
    of Target.Byte. *)
 
-PROCEDURE Index_bits (bits_addr_align: Alignment := 1);
+PROCEDURE Index_bits (bits_addr_align: Alignment := 1;  span: INTEGER := 0;
+                      gran: INTEGER := 1);
 (* s1.A := s1.A + s0.I ; pop -- note that s0.I must be less than
-  or equal to the alignment of s1.A, otherwise bad code will be generated. *)
+  or equal to the alignment of s1.A, otherwise bad code will be generated.
+  span > 0 is the size in bits of the packed array that s0.I indexes, which
+  starts at s1.A; a load or store at a run-time bit offset then goes through
+  that array's bytes, as its elements may cross a byte.  s0.I is always a
+  multiple of gran (an element's size); a load or store of a value that may
+  cross a boundary of a power of two as large goes through the bytes the
+  value lies in. *)
 
 PROCEDURE Boost_addr_alignment (a: Alignment);
 (* note that the referent of s0.A has an alignment of at least 'a'. *)

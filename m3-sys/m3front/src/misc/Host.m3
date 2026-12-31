@@ -22,7 +22,6 @@ PROCEDURE Initialize (READONLY options: ARRAY OF TEXT): BOOLEAN =
     init_floats          := FALSE;
     vs_debug             := FALSE;
     load_map             := TRUE;
-    stack_walker         := TRUE;
     nested_calls         := FALSE;
     nested_procs_first   := FALSE;
     inline_nested_procs  := TRUE;
@@ -31,6 +30,7 @@ PROCEDURE Initialize (READONLY options: ARRAY OF TEXT): BOOLEAN =
     clean_jumps          := TRUE;
     doNarrowChk          := TRUE;
     doRangeChk           := TRUE;
+    doOverflowChk        := FALSE;
     doReturnChk          := TRUE;
     doCaseChk            := TRUE;
     doTCaseChk           := TRUE;
@@ -85,6 +85,10 @@ PROCEDURE ProcessArg (t: TEXT): BOOLEAN =
       doNarrowChk := FALSE;
     ELSIF (Text.Equal (t, "-NoRangeChk")) THEN
       doRangeChk := FALSE;
+    ELSIF (Text.Equal (t, "-OverflowChk")) THEN
+      doOverflowChk := TRUE;
+    ELSIF (Text.Equal (t, "-NoOverflowChk")) THEN
+      doOverflowChk := FALSE;
     ELSIF (Text.Equal (t, "-NoReturnChk")) THEN
       doReturnChk := FALSE;
     ELSIF (Text.Equal (t, "-NoCaseChk")) THEN
@@ -99,6 +103,7 @@ PROCEDURE ProcessArg (t: TEXT): BOOLEAN =
       doAsserts   := FALSE;
       doNarrowChk := FALSE;
       doRangeChk  := FALSE;
+      doOverflowChk := FALSE;
       doReturnChk := FALSE;
       doCaseChk   := FALSE;
       doTCaseChk  := FALSE;
@@ -116,8 +121,6 @@ PROCEDURE ProcessArg (t: TEXT): BOOLEAN =
       load_map := TRUE;
     ELSIF (Text.Equal (t, "-No_load_map")) THEN
       load_map := FALSE;
-    ELSIF (Text.Equal (t, "-No_stack_walker")) THEN
-      stack_walker := FALSE;
     ELSIF (Text.Equal (t, "-nested_calls")) THEN
       nested_calls  := TRUE;
     ELSIF (Text.Equal (t, "-no_nested_calls")) THEN

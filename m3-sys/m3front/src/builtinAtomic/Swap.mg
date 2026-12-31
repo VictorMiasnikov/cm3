@@ -7,7 +7,7 @@
 GENERIC MODULE Swap (Rep, Atomic);
 
 IMPORT CG, CallExpr, Expr, ExprRep, Procedure, Target, TInt, M3ID;
-IMPORT Value, Formal, Type, ProcType, Error, EnumExpr;
+IMPORT Value, Formal, Type, ProcType, Error, EnumExpr, RunTyme;
 
 VAR Z: CallExpr.MethodList;
 VAR formals: Value.T;
@@ -17,12 +17,7 @@ PROCEDURE Check (ce: CallExpr.T;  VAR cs: Expr.CheckState) =
   BEGIN
     EVAL Formal.CheckArgs (cs, ce.args, formals, ce.proc);
     IF EnumExpr.Split (ce.args[2], order, t) AND TInt.ToInt (order, z) THEN
-      CASE z OF
-      | ORD(CG.MemoryOrder.Sequential) =>
-        (* ok *)
-      ELSE
-        Error.Warn (0, "Store currently only supports Order.Sequential");
-      END;
+      (* every order is allowed *)
     ELSE
       Error.Msg ("order must be an enumeration constant");
     END;
@@ -33,9 +28,29 @@ PROCEDURE Prep (ce: CallExpr.T) =
   BEGIN
     Expr.PrepLValue (ce.args[0], traced := TRUE);
     Expr.Prep (ce.args[1]);
+    IF Expr.LoadNeedsBarrier (ce.args[0], Rep.T) THEN
+      (* The old value is a traced reference loaded from global, heap or
+         indirect storage, so it gets the read barrier, as an ordinary
+         load does.  The barrier branches, so it runs here and the result
+         waits in a temporary. *)
+      Swap (ce);
+      RunTyme.EmitCheckLoadTracedRef ();
+      ce.tmp := CG.Pop ();
+    END;
   END Prep;
 
 PROCEDURE Compile (ce: CallExpr.T) =
+  BEGIN
+    IF ce.tmp = NIL THEN
+      Swap (ce);
+    ELSE
+      CG.Push (ce.tmp);
+      CG.Free (ce.tmp);
+      ce.tmp := NIL;
+    END;
+  END Compile;
+
+PROCEDURE Swap (ce: CallExpr.T) =
   VAR order: Target.Int;  z: INTEGER;  t: Type.T;
   BEGIN
     Expr.CompileAddress (ce.args[0], traced := TRUE);
@@ -45,7 +60,7 @@ PROCEDURE Compile (ce: CallExpr.T) =
     CG.Exchange (Type.CGType(Rep.T, in_memory := TRUE),
                  order := VAL(z, CG.MemoryOrder));
     Expr.NoteWrite (ce.args[0]);
-  END Compile;
+  END Swap;
 
 PROCEDURE Initialize () =
   VAR
@@ -74,8 +89,8 @@ PROCEDURE Initialize () =
                                  Compile,
                                  CallExpr.NoLValue,
                                  CallExpr.NoLValue,
-                                 CallExpr.NotBoolean,
-                                 CallExpr.NotBoolean,
+                                 CallExpr.PrepNoBranch,
+                                 CallExpr.NoBranch,
                                  CallExpr.NoValue,
                                  CallExpr.NoBounds,
                                  CallExpr.IsNever, (* writable *)

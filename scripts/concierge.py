@@ -71,8 +71,9 @@
 # otherwise instructed the concierge will build only the C and
 # integrated backends (only on I386_NT) and will not build GCC.
 #
-# Developers can specify `-gcc` or `--backend gcc` the build the GCC
+# Developers can specify `-gcc` or `--backend gcc` to build the GCC
 # backend.
+# Or could specify `-llvm` or `--backend llvm` to build the LLVM backend
 #
 # GCC is not included in the distribution tarball and is not available
 # on new system installs, it must be built from source using
@@ -101,7 +102,6 @@ HEADLESS = "headless"
 # Operating system classifications.
 POSIX = "POSIX"
 WIN32 = "WIN32"
-
 
 # Setup logging to `concierge.log`
 
@@ -224,9 +224,9 @@ COMPILER_DEFINE = -D<name> | -D<name>=<value>
 
 Select the backend to use for compliation.  Breaking from tradition,
 the "c" backend is used as the default if nothing is specified, and
-the gcc backend is only built when explicitly requested.
+the gcc or llvm backend is only built when explicitly requested.
 
-BACKEND_OPTION = --backend (c|gcc|integrated) | -c | -gcc | -integrated
+BACKEND_OPTION = --backend (c|gcc|integrated|llvm) | -c | -gcc | -integrated | -llvm
 
 Select the compile target.  The command-line "--target" takes
 precedence over the "CM3_TARGET" environment variable, which takes
@@ -300,7 +300,7 @@ class Platform:
             "ALPHA", "ALPHA32", "ALPHA64", "AMD64", "ARM", "ARMEL", "ARM32",
             "ARM64", "ARM64EC", "IA64", "I386", "PPC", "PPC32", "PPC64",
             "SPARC", "SPARC32", "SPARC64", "MIPS32", "MIPS64EL", "MIPS64",
-            "PA32", "PA64", "RISCV64", "SH"
+            "PA32", "PA64", "RISCV64", "S390X", "SH"
         ]
         systems = [
             "AIX",  "CE", "CYGWIN", "DARWIN", "FREEBSD", "HAIKU",
@@ -349,8 +349,15 @@ class Platform:
             ["FreeBSD4", "I386_CYGWIN", "I386_FREEBSD", "I386_LINUX", "I386_NETBSD", "LINUXLIBC6", "SOLgnu"]
 
     def has_integrated_backend(self):
-        "The integrated backend supports only 32-bit Windows"
-        return self.name() in ["NT386", "I386_NT"]
+        "The integrated backend supports only 32-bit Windows and I386_LINUX"
+        return self.name() in ["NT386", "I386_NT", "I386_LINUX"]
+
+    def has_llvm_backend(self):
+        "The llvm backend only supported on Linux at present"
+        if re.search(r"LINUX", self.name()):
+            return True
+        else:
+            return False
 
     def has_serial(self):
         return self.is_win32()
@@ -379,6 +386,7 @@ class Platform:
         "Map Python's architecture name to CM3's architecture name"
         if arch == "x86_64": arch = "amd64"
         if arch == "x86": arch = "i386"
+        if arch == "aarch64": arch = "arm64"  # Linux's name; macOS says arm64
         return arch
 
     def _map_os(self, os):
@@ -418,6 +426,7 @@ class Cm3:
         self._keep_going = False
         self._list_only  = False
         self._no_action  = False
+        self._no_buffering  = False
 
     def backend(self):
         "The compiler backend to use when building packages"
@@ -430,12 +439,16 @@ class Cm3:
         if self._backend == "integrated" and not self.target().has_integrated_backend():
             self._backend = "c"
 
-        assert self._backend in ["c", "gcc", "integrated"]
+        # Don't try to use the llvm backend when not available.
+        if self._backend == "llvm" and not self.target().has_llvm_backend():
+            self._backend = "c"
+
+        assert self._backend in ["c", "gcc", "integrated", "llvm"]
         return self._backend
 
     def build(self, *paths):
         "Relative to root of current build directory"
-        return self.source(*paths) / self.build_dir()
+        return Path(self.source(*paths)) / Path(self.build_dir())
 
     def build_dir(self):
         "Basename of build directory"
@@ -566,13 +579,17 @@ class Cm3:
         "Perform a dry-run, do not make any changes to the system"
         return self._no_action
 
+    def no_buffering(self):
+        "Let cm3 child process not buffer its output"
+        return self._no_buffering
+
     def script(self):
         "The script is used to locate the source directory"
         return Path(self._script).resolve()
 
     def set_options(self, namespace):
         "Inform CM3 of options detected in argument parsing"
-        for attr in ["_keep_going", "_list_only", "_no_action"]:
+        for attr in ["_keep_going", "_list_only", "_no_action", "_no_buffering"]:
             if hasattr(namespace, attr):
                 setattr(self, attr, getattr(namespace, attr))
 
@@ -581,7 +598,7 @@ class Cm3:
         script_path = self.script()
         script_dir  = script_path.parent
         source_dir  = script_dir.parent
-        return source_dir.joinpath(*paths)
+        return source_dir.joinpath(*paths).as_posix()
 
     def target(self):
         "Compilation target, passed to CM3"
@@ -610,6 +627,15 @@ class Cm3:
     def use_gcc_backend(self):
         return self.backend() == "gcc"
 
+    def use_llvm_backend(self):
+        return self.backend() == "llvm"
+
+    def get_backend(self):
+        return self._backend
+
+    def set_backend(self, be):
+        self._backend = be
+
 
 class WithCm3:
     "Provides access to cm3 build context"
@@ -632,10 +658,14 @@ class WithCm3:
             "keep_going",
             "list_only",
             "no_action",
+            "no_buffering",
             "source",
             "target",
             "use_c_backend",
-            "use_gcc_backend"
+            "get_backend",
+            "set_backend",
+            "use_gcc_backend",
+            "use_llvm_backend"
         ]
         if method_name not in forwards:
             raise AttributeError
@@ -646,7 +676,7 @@ class WithCm3:
 
     def rmdir(self, dir):
         "Recursively remove a directory"
-        if dir.is_dir():
+        if Path(dir).is_dir():
             print("rm", "-Rf", dir)
             if not self.no_action():
                 shutil.rmtree(dir)
@@ -752,7 +782,6 @@ class PackageDatabase(WithCm3):
         "Do we try to build this package?"
         if os.environ.get("CM3_ALL"):
             return True
-
         if name == "X11R4":  return self.target().is_posix()
         if name == "m3cc":   return self.use_gcc_backend()
         if name == "m3gdb":  return self.use_gcc_backend() and self.target().has_gdb()
@@ -852,21 +881,31 @@ class PackageAction(WithCm3):
         "Execute a cm3 child process"
         cwd  = self.source(package_path)
         args = [str(self.exe())] + args + self.defines() + self.flags()
-        print("cd", cwd)
-        print(*args)
+        print("\ncd", cwd, "\n", flush = True)
+        print(*args, flush = True)
 
         if self.no_action():
             return
 
-        proc = subprocess.run(
-            args,
-            cwd=cwd,
-            env=self.env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            errors="ignore"
-        )
-        sys.stdout.write(proc.stdout)
+        #if noBuffering the cm3 process sends output direct which aids debug
+        if self.no_buffering():
+            proc = subprocess.run(
+                args,
+                cwd=cwd,
+                env=self.env(),
+                errors="ignore"
+            )
+        else:
+            proc = subprocess.run(
+                args,
+                cwd=cwd,
+                env=self.env(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                errors="ignore"
+            )
+            sys.stdout.write(proc.stdout)
+
         proc.check_returncode()
 
     def success(self):
@@ -888,6 +927,12 @@ class PackageAction(WithCm3):
         # to be specified.
         if self.use_c_backend():
             defines.append(f"-DM3_BACKEND_MODE=C")
+
+        if self.use_gcc_backend():
+            defines.append(f"-DM3_BACKEND_MODE=ExternalAssembly")
+
+        if self.use_llvm_backend():
+            defines.append(f"-DM3_BACKEND_MODE=StAloneLlvmObj")
 
         # Include any defines given on the command-line.
         return defines + self.cm3().defines()
@@ -1068,7 +1113,7 @@ class WithPackageActions(WithPackageDb):
             action = constructor(self.cm3())
             def executor(packages):
                 paths = self.get_package_paths(packages)
-                print(method_name, *paths)
+                print(method_name, *paths, flush = True)
                 action.execute(paths)
             return executor
         except KeyError:
@@ -1098,6 +1143,7 @@ class ConciergeCommand(WithPackageActions):
         keep_going = False
         list_only  = False
         no_action  = False
+        no_buffering  = False
 
         for option in ["-k", "--keep-going"]:
             while option in args:
@@ -1114,9 +1160,15 @@ class ConciergeCommand(WithPackageActions):
                 args.remove(option)
                 no_action = True
 
+        for option in ["-b", "--no-buffering"]:
+            while option in args:
+                args.remove(option)
+                no_buffering = True
+
         setattr(namespace, "_keep_going", keep_going)
         setattr(namespace, "_list_only",  list_only)
         setattr(namespace, "_no_action",  no_action)
+        setattr(namespace, "_no_buffering",  no_buffering)
 
     @classmethod
     def _parse_compiler_options(cls, args, namespace):
@@ -1143,12 +1195,12 @@ class ConciergeCommand(WithPackageActions):
                 backend = tail.pop(0)
             elif head.startswith("--backend="):
                 backend = head[10:]
-            elif head in ["-c", "-gcc", "-integrated"]:
+            elif head in ["-c", "-gcc", "-integrated", "-llvm"]:
                 backend = head[1:]
             else:
                 args.append(head)
 
-        if backend not in ["c", "gcc", "integrated"]:
+        if backend not in ["c", "gcc", "integrated", "llvm"]:
             raise UsageError(f"{backend} is not a recognized backend")
 
         setattr(namespace, "_backend", backend)
@@ -1173,7 +1225,10 @@ class ConciergeCommand(WithPackageActions):
             "-times",      # produce a dump of elapsed times
             "-trace",      # trace quake code execution
             "-verbose",    # list internal steps as they are performed
-            "-why"         # explain why code is being recompiled
+            "-why",        # explain why code is being recompiled
+            "-g0",         # turn off debug generation in backends
+            "-O2",         # optimise in backends, as m3back_optimize's default
+            "-O3"          # turn on full optimisation in backends
         ]
         flags   = [arg for arg in args if arg in cm3flags]
         args[:] = [arg for arg in args if arg not in flags]
@@ -1218,15 +1273,15 @@ class ConciergeCommand(WithPackageActions):
     def cp(self, src, dst):
         "Copy a file"
         if src.is_file():
-            print("cp", "-P", src, dst)
+            print("\ncp", "-P", src, dst, "\n")
             if not self.no_action():
                 shutil.copy(src, dst)
 
     def mkdir(self, dir):
         "Create a directory"
-        print("mkdir", "-p", dir)
+        print("\nmkdir", "-p", dir, "\n")
         if not self.no_action():
-            dir.mkdir(parents=True, exist_ok=True)
+            Path(dir).mkdir(parents=True, exist_ok=True)
 
     def rm(self, file):
         "Remove a file"
@@ -1290,27 +1345,185 @@ class UpgradeCommand(ConciergeCommand):
     "Upgrade compiler and core system"
 
     def execute(self):
-        base_packages = ["+front", "+m3bundle", "-m3cc"]
+        #reset the config files - we are doing an upgrade, so need a clean slate
+        self._install_config()
 
-        # Guarantee a basic config if we're on a clean system.
-        if not self.install("bin/cm3.cfg").is_file():
-            self._install_config()
+        if self.use_gcc_backend():
+            self._doGcc()
+        elif self.use_llvm_backend():
+            self._doLLVM()
+        else:
+            self._doCandIntegrated()
 
-        # Build GCC first if we will need it.
-        if self.use_gcc_backend() and not self.install("bin/cm3cg").is_file():
+        # _doGcc and _doLLVM may leave cm3.cfg without M3_BACKEND_MODE
+        # (_resetCfg); write it with the backend's mode, so that the install,
+        # and m3tests run with it, use that backend rather than the default.
+        self._write_cfg()
+
+    def _doGcc(self):
+        "Do the gcc backend"
+
+        if not self.install("bin/cm3cg").is_file():
+            #assume CI/CD or corruption and build m3cc from scratch
+            #and front using C backend
+            base_packages = ["+front", "+m3bundle", "-m3cc"]
+
+            #after setting the backend we have to ensure the
+            #cm3.cfg installed config file has no M3_BACKEND_MODE
+            #setting as it overrides the one we place on the command line.
+
+            #test not building the compiler with c backend first
+            #self.set_backend("c")
+            #self._resetCfg()
+
+            #self.realclean(base_packages)
+            #self.buildship(base_packages)
+            #self._ship_front()
+
+            #set backend back to gcc
+            self.set_backend("gcc")
+            self._resetCfg()
+
+            #build gcc backend and ship
+            self.realclean(["m3cc"])
             self.buildship(["m3cc"])
             self._ship_back()
 
-        # Then ensure we don't use an outdated GCC.
-        self._clean()
+            #build compiler with gcc backend
+            self.realclean(base_packages)
+            self.buildship(base_packages)
+            self._ship_front()
 
-        # Build the compiler using the installed version of the system.
-        self._run_pass(base_packages)
+            #and once more
+            self.realclean(base_packages)
+            self.buildship(base_packages)
+            self._ship_front()
+        else:
+            #build using installed gcc backend
+            base_packages = ["+front", "+m3bundle", "-m3cc", "-m3core", "-libm3"]
+            runtime_packages = ["+m3core", "+libm3"]
 
-        # Use the new compiler to build the core system.  There is no
-        # need to rebuild GCC in the second pass.
-        self._install_config()
-        self._run_pass(base_packages, build_gcc = False)
+            #we follow the design of upgrade.sh and not build the runtime first
+            #since the runtime could have been changed wrt to front end
+            #but this has problems when the runtime was previously built with
+            #the C backend. In this case one option is to manually
+            #compile and ship the runtime using the gcc backend
+            self.realclean(base_packages)
+            self.buildship(base_packages)
+            self._ship_front()
+
+            #force build of cm3cg
+            self.realclean(["m3cc"])
+            self.buildship(["m3cc"])
+            self._ship_back()
+
+            #second pass build runtime and base
+            self.realclean(runtime_packages)
+            self.buildship(runtime_packages)
+            self.realclean(base_packages)
+            self.buildship(base_packages)
+            self._ship_front()
+
+    def _doCandIntegrated(self):
+        "Do the C and integrated backends"
+
+        #assume front contains m3core and libm3 as first packages
+        base_packages = ["+front", "+m3bundle", "-m3cc"]
+
+        #first build
+        self.realclean(base_packages)
+        self.buildship(base_packages)
+        self._ship_front()
+
+        #second build
+        self.realclean(base_packages)
+        self.buildship(base_packages)
+        self._ship_front()
+
+    def _doLLVM(self):
+        "Do the LLVM backend"
+
+        if not self.install("bin/m3llvm").is_file():
+
+            base_packages = ["+front", "+m3bundle", "-m3cc"]
+
+            #after setting the backend we have to ensure the
+            #cm3.cfg installed config file has no M3_BACKEND_MODE
+            #setting as it overrides the one we place on the command line.
+
+            #set backend back to gcc
+            self.set_backend("gcc")
+            self._resetCfg()
+
+            #build gcc backend and ship
+            self.realclean(["m3cc"])
+            self.buildship(["m3cc"])
+            self._ship_back()
+
+            #build compiler with gcc backend
+            #have to build llvm backed with compiler built with gcc backend
+            #because of incompatible c issues dealing with procs
+            #returning structs
+            self.realclean(base_packages)
+            self.buildship(base_packages)
+            self._ship_front()
+
+            #and once more, as _doGcc does.  The llvm backend is compiled
+            #by the compiler just shipped, so the packages it imports
+            #(m3middle, ...) must be compiled by that compiler too, not by
+            #the one we started with: if the two fingerprint a type
+            #differently, the link fails with "bad version stamps".
+            self.realclean(base_packages)
+            self.buildship(base_packages)
+            self._ship_front()
+
+            #now do the llvm build
+            #base_packages = ["+front", "+m3bundle", "+llvm", "-m3cc"]
+
+            #force build of llvm using gcc backend
+            self.realclean(["+llvm"])
+            self.buildship(["+llvm"])
+
+            #set backend to llvm
+            self.set_backend("llvm")
+            self._resetCfg()
+
+            #llvm not in front
+            base_packages = ["+front", "+m3bundle", "-m3cc"]
+
+            #build compiler with llvm backend
+            self.realclean(base_packages)
+            self.buildship(base_packages)
+            self._ship_front()
+
+            #second build with llvm can be skipped
+            #self.realclean(base_packages)
+            #self.buildship(base_packages)
+            #self._ship_front()
+        else:
+            #build using installed llvm backend
+            base_packages = ["+front", "+m3bundle", "-m3cc", "-m3core", "-libm3"]
+            runtime_packages = ["+m3core", "+libm3"]
+
+            self.realclean(base_packages)
+            self.buildship(base_packages)
+            self._ship_front()
+
+            #force build of llvm
+            self.realclean(["+llvm"])
+            self.buildship(["+llvm"])
+
+            #second pass build runtime and base
+            self.realclean(runtime_packages)
+            self.buildship(runtime_packages)
+            self.realclean(base_packages)
+            self.buildship(base_packages)
+            self._ship_front()
+
+    def _resetCfg(self):
+        "reset the cm3.cfg file, with no M3_BACKEND_MODE (see _write_cfg)"
+        self._write_cfg(with_backend=False)
+
 
     def _clean(self):
         "Delete lingering cm3cg so we can't accidentally use an old version"
@@ -1370,7 +1583,7 @@ class UpgradeCommand(ConciergeCommand):
     def _install_config(self):
         "Copy config for distribution"
 
-        src = self.source("m3-sys/cminstall/src/config")
+        src = Path(self.source("m3-sys/cminstall/src/config"))
         dst = self.install("bin/config")
 
         # Delete the old config files.
@@ -1380,16 +1593,33 @@ class UpgradeCommand(ConciergeCommand):
         self.mkdir(dst)
 
         # Copy all files from src to dst.
-        for config in src.iterdir():
+        for config in Path(src).iterdir():
             self.cp(config, dst)
 
         # Write new cm3.cfg
+        self._write_cfg()
+
+    def _write_cfg(self, with_backend=True):
+        """Write cm3.cfg, setting M3_BACKEND_MODE for the current backend.
+
+        Without the backend (_resetCfg), the mode passed to cm3 as
+        -DM3_BACKEND_MODE=... during a build is not overridden; but an
+        install whose cm3.cfg has no mode falls back to cm3cfg.common's
+        default, "3", the gcc backend.  So the gcc and llvm upgrades write
+        it again, with the mode, when they finish."""
         if self.no_action():
             return
 
         backend = ''
-        if self.use_c_backend():
-            backend = 'readonly M3_BACKEND_MODE = "C"\n'
+        if with_backend and self.use_c_backend():
+            #backend = 'readonly M3_BACKEND_MODE = "C"\n'
+            backend = ' M3_BACKEND_MODE = "C"\n'
+
+        if with_backend and self.use_gcc_backend():
+            backend = ' M3_BACKEND_MODE = "ExternalAssembly"\n'
+
+        if with_backend and self.use_llvm_backend():
+            backend = ' M3_BACKEND_MODE = "StAloneLlvmObj"\n'
 
         cross_compile = ''
         if self.config() == "I386_LINUX":
@@ -1418,10 +1648,12 @@ class FullUpgradeCommand(UpgradeCommand):
         super().execute()
 
         # Clean, but again there is no point in rebuilding GCC.
-        self.realclean([ALL, "-m3cc"])
+        self.realclean([ALL, "-m3cc", "-llvm"])
 
         # Reinstall all packages.
-        self.buildship(self.packages())
+        #fixme - should exclude the compiler at this point we have upgraded it
+        #self.buildship([ALL, "-m3cc", "-llvm"]) does not work on NT
+        self.buildship(self.packages() + ["-llvm"] + ["-m3cc"] + ["-front"])
 
     def packages(self):
         "Return the packages requested on the command-line"
@@ -1495,12 +1727,12 @@ class InstallCommand(ConciergeCommand):
 
         self.bootstrap()
 
-        # Ensure new install is in PATH.
+        # Ensure new install is in PATH.  Use the host's separator: on
+        # AMD64_MINGW the target is not NT but Python is a Windows Python, and
+        # ":" would fuse the install with MSYS2's mingw64/bin, whose DLLs
+        # cm3.exe then cannot find (0xC0000135).
         path = os.environ["PATH"]
-        if self.target().is_nt():
-            path=f"{str(self.prefix())}/bin;{path}"
-        else:
-            path=f"{str(self.prefix())}/bin:{path}"
+        path = f"{str(self.prefix())}/bin{os.pathsep}{path}"
 
         os.environ["CM3_INSTALL"] = str(self.prefix())
         os.environ["PATH"] = path
@@ -1512,7 +1744,7 @@ class InstallCommand(ConciergeCommand):
 
         # Check that bootstrap sources are available.
         bootstrap_dir = self.source("bootstrap")
-        if not (bootstrap_dir / "CMakeLists.txt").is_file():
+        if not (Path(bootstrap_dir) / "CMakeLists.txt").is_file():
             raise FatalError("missing bootstrap directory")
 
         # Run an out-of-tree build with cmake.
@@ -1546,6 +1778,8 @@ class InstallCommand(ConciergeCommand):
             setup = setup + ["-A", "x64"]
         elif self.config() == "I386_NT":
             setup = setup + ["-A", "Win32"]
+        elif self.config() == "ARM64_NT":
+            setup = setup + ["-A", "ARM64"]
 
         self.rmdir(self.prefix())
 
@@ -1553,8 +1787,8 @@ class InstallCommand(ConciergeCommand):
         build   = ["cmake", "--build",   build_dir]
         install = ["cmake", "--install", build_dir]
         if self.target().is_nt():
-            build   = build + ["--config", "Debug"]
-            install = install + ["--config", "Debug"]
+            build   = build + ["--config", "RelWithDebInfo"]
+            install = install + ["--config", "RelWithDebInfo"]
 
         # Execute cmake steps.
         for command in [setup, build, install]:
@@ -1600,22 +1834,24 @@ class MakeBootstrapCommand(ConciergeCommand):
         # Copy generated C files to bootstrap.
         package_dirs = []
         for package_path in self.get_package_paths(packages):
-            cmakelists = Path(package_path) / "CMakeLists.txt"
+            cmakelists = self.source() / Path(package_path) / "CMakeLists.txt"
             if not cmakelists.is_file():
                 continue
-            package_dir = bootstrap_dir / Path(package_path).name
+            package_dir = Path(bootstrap_dir) / Path(package_path).name
+
             self.mkdir(package_dir)
             self.cp(cmakelists, package_dir)
-            package_dirs.append(package_dir.name)
+            package_dirs.append(Path(package_dir).name)
 
             package_sources = []
             if not self.no_action():
-                for file in self.build(package_path).iterdir():
+
+                for file in Path(self.build(package_path)).iterdir():
                     if file.suffix in [".c", ".cpp", ".h"]:
                         self.cp(file, package_dir)
                         package_sources.append(file.name)
 
-                with open(package_dir / "sources.lst", "w") as sources:
+                with open(Path(package_dir) / "sources.lst", "w") as sources:
                     sources.write("set(cm3_SOURCES\n")
                     for filename in sorted(package_sources):
                         sources.write(f"{filename}\n")
@@ -1628,15 +1864,16 @@ project(cm3 LANGUAGES C CXX)
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
    set(CMAKE_INSTALL_PREFIX "{cmake_install_prefix}" CACHE PATH "..." FORCE)
 endif()
+set(M3Target "{self.target().name()}")
 include(GNUInstallDirs)
 include(bootstrap.cmake)
 """
         if not self.no_action():
-            with open(bootstrap_dir / "CMakeLists.txt", "w") as cmake:
+            with open(Path(bootstrap_dir) / "CMakeLists.txt", "w") as cmake:
                 cmake.write(cmake_header)
                 for dir in sorted(package_dirs):
                     cmake.write(f"add_subdirectory({dir})\n")
-        self.cp(self.source("scripts/bootstrap.cmake"), bootstrap_dir)
+        self.cp(Path(self.source("scripts/bootstrap.cmake")), Path(bootstrap_dir))
 
         # Generate tarballs.
         distname = f"cm3-boot-{self.config()}-{self.version()}"
@@ -1661,7 +1898,8 @@ include(bootstrap.cmake)
 
     def tar(self, tarfile, args):
         self.rm(Path(tarfile))
-        command = ["tar", "acf", tarfile, "--warning=no-file-changed"] + args
+        tar_cmd = "gtar" if shutil.which("gtar") else "tar"
+        command = [tar_cmd, "acf", tarfile, "--warning=no-file-changed"] + args
 
         print(*command)
         if not self.no_action():
@@ -1674,12 +1912,34 @@ include(bootstrap.cmake)
     def tag(self):
         "Get the version from the current tag"
         try:
-            return subprocess.check_output(["git", "describe", "--abbrev=0"], errors="ignore").rstrip()
+            return subprocess.check_output(["git", "describe", "--abbrev=0", "--tags"], errors="ignore").rstrip()
         except:
             return None
 
 
 class MakeDistributionCommand(MakeBootstrapCommand):
+
+    @staticmethod
+    def excluded_sources(source_path):
+        "Tracked files under a directory that 7z's -xr@.gitignore drops"
+        root = Path(source_path)
+        ignored = set()
+        for line in (root / ".gitignore").read_text().splitlines():
+            line = line.strip()
+            # plain directory names only: no negation, comment, glob or path
+            if line.endswith("/") and not line.startswith(("!", "#")) \
+               and not any(c in line[:-1] for c in "*?[/"):
+                ignored.add(line.rstrip("/"))
+        skipped = [l.strip().rstrip("/") for l in (root / "scripts/7z.exclude").read_text().splitlines() if l.strip()]
+        tracked = subprocess.check_output(["git", "ls-files"], cwd=root, errors="ignore").splitlines()
+        result = []
+        for f in tracked:
+            parts = f.split("/")
+            if parts[0] in skipped or any(p in skipped for p in parts[:-1]):
+                continue
+            if any(p in ignored for p in parts[:-1]):
+                result.append(f)
+        return result
 
     def execute(self):
         # Prepare bootstrap.
@@ -1690,21 +1950,36 @@ class MakeDistributionCommand(MakeBootstrapCommand):
 
         # Generate tarball.
         distname = f"cm3-dist-{self.config()}-{self.version()}"
-        parent   = str(self.source().parent)
-        source   = self.source().name
+        source_path = Path(self.source())
+        parent   = str(source_path.parent)
+        source   = source_path.name
 
         if self.target().is_win32():
             self.zip(f"{source}/{distname}.7z", [f"-xr@{source}/.gitignore", f"-xr@{source}/scripts/7z.exclude", f"{source}"], cwd=parent)
             self.zip(f"{source}/{distname}.7z", [f"{source}/bootstrap"], cwd=parent, noclean=True)
+            # 7z's -xr@.gitignore ignores .gitignore's "!**/src/**/", so it
+            # drops source directories named like a build directory (e.g.
+            # m3core/src/thread/AMD64_NT).  Add those tracked files back.
+            missing = self.excluded_sources(source_path)
+            if missing:
+                listfile = Path(parent) / f"{distname}.7z.list"
+                listfile.write_text("".join(f"{source}/{f}\n" for f in missing))
+                self.zip(f"{source}/{distname}.7z", [f"@{listfile}"], cwd=parent, noclean=True)
+                listfile.unlink()
         else:
-            parent  = str(self.source().parent)
+            parent  = str(source_path.parent)
             command = [
                 "--directory", parent,
                 "--exclude=*.7z",
                 "--exclude=*.tar.xz",
                 f"--transform=s!^{source}!{distname}!",
+                # bootstrap is git-ignored, so name it explicitly, then
+                # exclude it from the walk of the tree below: GNU tar's
+                # --exclude applies to the names after it, and a second copy
+                # is stored as a hard link to the first, which bsdtar (the
+                # macOS tar) reports as an error and exits non-zero.
                 f"{source}/bootstrap",
-                f"{source}/m3-sys/cminstall/src/config",
+                f"--exclude={source}/bootstrap",
                 "--exclude-vcs",          # Don't include .git
                 "--exclude-vcs-ignores",  # Don't include things ignored by git
                 "--exclude=m3-sys/m3cc",  # Don't include GCC
@@ -1736,6 +2011,7 @@ class Concierge:
         self._keep_going = False
         self._list_only  = False
         self._no_action  = False
+        self._no_buffering  = False
 
         # Package defaults.
         self._actions  = []
